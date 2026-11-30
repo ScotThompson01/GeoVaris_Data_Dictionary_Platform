@@ -9,6 +9,9 @@ from app.models.audit_event import AuditEvent
 from app.models.client import Client
 from app.models.client_access import ClientAccess
 from app.models.data_source import DataSource
+from app.models.postgresql_profiling_account_approval import (
+    PostgreSQLProfilingAccountApprovalRecord,
+)
 from app.models.project import Project
 from app.models.project_access import ProjectAccess
 from app.models.scan import Scan
@@ -27,6 +30,7 @@ __all__ = [
     "Project",
     "ProjectAccess",
     "DataSource",
+    "PostgreSQLProfilingAccountApprovalRecord",
     "Scan",
     "SourceObject",
     "DataField",

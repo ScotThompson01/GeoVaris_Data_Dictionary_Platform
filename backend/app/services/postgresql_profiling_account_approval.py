@@ -26,6 +26,42 @@ class PostgreSQLProfilingAccountApprovalError(ValueError):
     """A trusted database account approval is unavailable or invalid."""
 
 
+def validate_postgresql_profiling_account_username(
+    username: object,
+) -> str:
+    """Validate an exact PostgreSQL account name without normalization.
+
+    GeoVaris conservatively limits account names to 63 UTF-8 bytes.
+    This prevents accepting names that standard PostgreSQL identifier
+    handling could truncate. The original valid value is returned.
+
+    This function does not establish account approval.
+    """
+    if not isinstance(username, str) or not username.strip():
+        raise PostgreSQLProfilingAccountApprovalError(
+            "A valid profiling database username is required."
+        )
+
+    if "\x00" in username:
+        raise PostgreSQLProfilingAccountApprovalError(
+            "Profiling database username contains an invalid character."
+        )
+
+    try:
+        byte_length = len(username.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise PostgreSQLProfilingAccountApprovalError(
+            "Profiling database username has invalid Unicode."
+        ) from None
+
+    if byte_length > 63:
+        raise PostgreSQLProfilingAccountApprovalError(
+            "Profiling database username exceeds the permitted byte length."
+        )
+
+    return username
+
+
 def require_postgresql_profiling_account_approval(
     *,
     db: Session,
@@ -89,6 +125,8 @@ def require_postgresql_profiling_account_approval(
             "A valid profiling database username is required."
         )
 
+    validate_postgresql_profiling_account_username(username)
+
     if (
         not isinstance(config.username, str)
         or not config.username.strip()
@@ -97,6 +135,8 @@ def require_postgresql_profiling_account_approval(
         raise PostgreSQLProfilingAccountApprovalError(
             "Profiling connection username mismatch."
         )
+
+    validate_postgresql_profiling_account_username(config.username)
 
     try:
         record = (
@@ -179,6 +219,8 @@ def require_postgresql_profiling_account_approval(
         raise PostgreSQLProfilingAccountApprovalError(
             "Profiling account approval is revoked or inconsistent."
         )
+
+    validate_postgresql_profiling_account_username(record.username)
 
     return PostgreSQLProfilingAccountApproval(
         data_source_id=data_source_id,

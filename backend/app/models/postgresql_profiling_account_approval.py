@@ -41,6 +41,23 @@ class PostgreSQLProfilingAccountApprovalRecord(Base):
             name="ck_pg_profile_account_username",
         ),
         CheckConstraint(
+            "octet_length(convert_to(username, 'UTF8')) <= 63",
+            name="ck_pg_profile_account_username_bytes",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            # Explicit Python whitespace inventory; independent of locale.
+            "length(btrim(username, "
+            "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || "
+            "chr(28) || chr(29) || chr(30) || chr(31) || chr(32) || "
+            "chr(133) || chr(160) || chr(5760) || "
+            "chr(8192) || chr(8193) || chr(8194) || chr(8195) || "
+            "chr(8196) || chr(8197) || chr(8198) || chr(8199) || "
+            "chr(8200) || chr(8201) || chr(8202) || "
+            "chr(8232) || chr(8233) || chr(8239) || "
+            "chr(8287) || chr(12288))) > 0",
+            name="ck_pg_profile_account_username_nonspace",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
             """
             (
                 revoked_at IS NULL
@@ -87,7 +104,10 @@ class PostgreSQLProfilingAccountApprovalRecord(Base):
     )
 
     username: Mapped[str] = mapped_column(
-        Text,
+        Text().with_variant(
+            Text(collation="C"),
+            "postgresql",
+        ),
         nullable=False,
     )
 
