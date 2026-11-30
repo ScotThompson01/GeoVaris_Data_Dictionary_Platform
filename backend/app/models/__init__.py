@@ -5,6 +5,9 @@ from app.models.postgresql_connection_identity import PostgreSQLConnectionIdenti
 from app.models.postgresql_profiling_account_approval import (
     PostgreSQLProfilingAccountApprovalRecord,
 )
+from app.models.postgresql_profiling_account_audit_event import (
+    PostgreSQLProfilingAccountAuditEvent,
+)
 from app.models.project import Project
 from app.models.project_access import ProjectAccess
 from app.models.scan import Scan
@@ -24,6 +27,7 @@ __all__ = [
     "DataSource",
     "PostgreSQLConnectionIdentity",
     "PostgreSQLProfilingAccountApprovalRecord",
+    "PostgreSQLProfilingAccountAuditEvent",
     "Scan",
     "SourceObject",
     "DataField",
