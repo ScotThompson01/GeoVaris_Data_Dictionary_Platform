@@ -6,6 +6,10 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from pathlib import Path
+import hashlib
+from app.core.config import settings as tls_settings
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError, capture_postgresql_tls_binding
 
 from app.models.postgresql_connection_identity import (
     PostgreSQLConnectionIdentity,
@@ -20,7 +24,7 @@ from app.services.postgresql_profiling_execution_policy import (
 
 
 @pytest.fixture
-def context(monkeypatch):
+def context(monkeypatch, compatibility_tls):
     source_id = uuid4()
     db = Mock()
 
@@ -31,6 +35,7 @@ def context(monkeypatch):
         database_name="synthetic_data",
         connection_revision=3,
         is_verified=True,
+        verified_ca_sha256=compatibility_tls.ca_sha256,
         verified_at=datetime.now(timezone.utc),
     )
 
@@ -54,7 +59,7 @@ def context(monkeypatch):
     monkeypatch.setattr(
         authorization.settings,
         "postgresql_verification_ssl_root_cert",
-        "/synthetic/ca.pem",
+        compatibility_tls.ca_path,
     )
     monkeypatch.setattr(
         authorization.settings,
@@ -65,7 +70,7 @@ def context(monkeypatch):
     checks = SimpleNamespace(
         configuration=Mock(),
         destination=Mock(),
-        certificate=Mock(),
+        certificate=Mock(wraps=authorization.capture_verified_postgresql_tls_binding),
         resolution=Mock(return_value="10.20.30.40"),
     )
 
@@ -80,8 +85,8 @@ def context(monkeypatch):
         checks.destination,
     )
     monkeypatch.setattr(
-        policy,
-        "require_postgresql_trusted_ca_file",
+        authorization,
+        "capture_verified_postgresql_tls_binding",
         checks.certificate,
     )
     monkeypatch.setattr(
@@ -216,12 +221,12 @@ def test_unapproved_destination_rejected_before_resolution(context):
 
 def test_unavailable_certificate_rejected_before_resolution(context):
     context.checks.certificate.side_effect = (
-        policy.PostgreSQLVerificationPolicyError(
+        PostgreSQLTLSBindingError(
             "Trusted CA certificate is unavailable."
         )
     )
 
-    with pytest.raises(ValueError, match="unavailable"):
+    with pytest.raises(PostgreSQLTLSBindingError, match="unavailable"):
         invoke(context)
 
     context.checks.destination.assert_called_once()
@@ -272,7 +277,8 @@ def test_success_returns_source_bound_profiling_snapshot(context):
         allowed_destinations="database.internal:5432",
     )
     context.checks.certificate.assert_called_once_with(
-        "/synthetic/ca.pem",
+        settings=authorization.settings,
+        verified_ca_sha256=context.identity.verified_ca_sha256,
     )
     context.checks.resolution.assert_called_once_with(
         host="database.internal",
@@ -438,3 +444,10 @@ def test_snapshot_does_not_contain_password_fields(context):
 
     assert forbidden_fields.isdisjoint(snapshot_data)
     assert forbidden_fields.isdisjoint(snapshot_data["config"])
+
+@pytest.fixture
+def compatibility_tls(tmp_path, monkeypatch):
+    ca = tmp_path / "compatibility-ca.pem"
+    ca.write_bytes(b"synthetic compatibility CA")
+    monkeypatch.setattr(tls_settings, "postgresql_verification_ssl_root_cert", str(ca))
+    return capture_postgresql_tls_binding(settings=tls_settings)

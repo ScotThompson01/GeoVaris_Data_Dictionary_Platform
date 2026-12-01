@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import psycopg
 from pydantic import SecretStr
 
@@ -9,6 +11,21 @@ from app.connectors.database.base import (
     BaseDatabaseConnector,
     DatabaseConnectionConfig,
 )
+
+
+from app.connectors.database.postgresql_protected_connection import (
+    protected_postgresql_connection_options,
+)
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+
+
+class _OmittedTLSBinding:
+    """Distinguish omitted TLS binding from invalid explicit binding."""
+
+    __slots__ = ()
+
+
+_TLS_BINDING_OMITTED = _OmittedTLSBinding()
 
 
 class _OmittedProtectedPassword:
@@ -58,26 +75,49 @@ class PostgreSQLConnector(BaseDatabaseConnector):
         config: DatabaseConnectionConfig,
         password: str | None = None,
         ssl_root_cert: str | None = None,
+        *,
+        tls_binding: PostgreSQLTLSBinding | None | _OmittedTLSBinding = (
+            _TLS_BINDING_OMITTED
+        ),
     ) -> None:
+        protected = tls_binding is not _TLS_BINDING_OMITTED
+
         try:
-            with psycopg.connect(
-                **self._connection_options(
+            options_context = (
+                protected_postgresql_connection_options(
+                    config=config,
+                    tls_binding=tls_binding,
+                    ssl_root_cert=ssl_root_cert,
+                )
+                if protected
+                else nullcontext(self._connection_options(
                     config,
                     password,
                     ssl_root_cert=ssl_root_cert,
-                )
-            ) as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT 1")
+                ))
+            )
 
-                    result = cursor.fetchone()
+            with options_context as options:
+                if protected:
+                    connection_context = psycopg.connect(
+                        **options,
+                        password=password,
+                    )
+                else:
+                    connection_context = psycopg.connect(**options)
 
-                    if result is None or result[0] != 1:
-                        raise ConnectionError(
-                            "PostgreSQL validation query failed."
-                        )
+                with connection_context as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT 1")
 
-        except psycopg.Error as exc:
+                        result = cursor.fetchone()
+
+                        if result is None or result[0] != 1:
+                            raise ConnectionError(
+                                "PostgreSQL validation query failed."
+                            )
+
+        except psycopg.Error:
             raise ConnectionError(
                 "Unable to validate the PostgreSQL connection."
             ) from None
@@ -382,6 +422,9 @@ class PostgreSQLConnector(BaseDatabaseConnector):
         password=None,
         statement_timeout_ms=30000,
         ssl_root_cert=None,
+        tls_binding: PostgreSQLTLSBinding | None | _OmittedTLSBinding = (
+            _TLS_BINDING_OMITTED
+        ),
     ):
         """Measure a numeric range using source-side PostgreSQL aggregation."""
         from app.connectors.database.postgresql_range_measurement import (
@@ -399,6 +442,11 @@ class PostgreSQLConnector(BaseDatabaseConnector):
             password=password,
             statement_timeout_ms=statement_timeout_ms,
             ssl_root_cert=ssl_root_cert,
+            **(
+                {"tls_binding": tls_binding}
+                if tls_binding is not _TLS_BINDING_OMITTED
+                else {}
+            ),
         )
 
 
@@ -413,6 +461,9 @@ class PostgreSQLConnector(BaseDatabaseConnector):
         password: str | None = None,
         statement_timeout_ms: int = 30000,
         ssl_root_cert: str | None = None,
+        tls_binding: PostgreSQLTLSBinding | None | _OmittedTLSBinding = (
+            _TLS_BINDING_OMITTED
+        ),
         protected_password: SecretStr | None | _OmittedProtectedPassword = (
             _PROTECTED_PASSWORD_OMITTED
         ),
@@ -425,6 +476,8 @@ class PostgreSQLConnector(BaseDatabaseConnector):
         # Only omission selects the legacy invocation. Explicit None
         # must reach the protected-path validator and be rejected.
         credential_options = {}
+        if tls_binding is not _TLS_BINDING_OMITTED:
+            credential_options["tls_binding"] = tls_binding
         if protected_password is not _PROTECTED_PASSWORD_OMITTED:
             credential_options["protected_password"] = protected_password
 

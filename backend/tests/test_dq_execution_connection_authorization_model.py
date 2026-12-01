@@ -41,13 +41,19 @@ def test_authorization_evidence_has_required_nonsecret_columns():
         "authorized_port",
         "authorized_database",
         "authorized_ip",
+        "authorized_ca_sha256",
         "authorized_at",
     }
 
     assert set(table.columns.keys()) == expected
 
-    for name in expected:
+    for name in expected - {"authorized_ca_sha256"}:
         assert table.c[name].nullable is False
+
+    assert table.c.authorized_ca_sha256.nullable is True
+    assert table.c.authorized_ca_sha256.type.length == 64
+    assert table.c.authorized_ca_sha256.default is None
+    assert table.c.authorized_ca_sha256.server_default is None
 
     assert [column.name for column in table.primary_key.columns] == [
         "execution_id"

@@ -211,6 +211,8 @@ def create_postgresql_profiling_account_approval(
                 "Connection revision is invalid or stale."
             )
 
+        _require_current_approval_tls_evidence(identity)
+
         existing = db.execute(
             select(PostgreSQLProfilingAccountApprovalRecord)
             .where(
@@ -457,3 +459,26 @@ def revoke_postgresql_profiling_account_approval(
     approval.revoked_at = revoked_at
 
     return approval
+
+
+def _require_current_approval_tls_evidence(identity) -> None:
+    """Require current verified CA evidence before approving an account."""
+    from app.core.config import settings
+    from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError
+    from app.services.postgresql_tls_evidence import (
+        capture_verified_postgresql_tls_binding,
+    )
+
+    try:
+        capture_verified_postgresql_tls_binding(
+            settings=settings,
+            verified_ca_sha256=getattr(
+                identity,
+                "verified_ca_sha256",
+                None,
+            ),
+        )
+    except PostgreSQLTLSBindingError:
+        raise PostgreSQLProfilingAccountManagementError(
+            "Current PostgreSQL TLS verification is required."
+        ) from None

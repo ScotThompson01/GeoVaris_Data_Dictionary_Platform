@@ -90,6 +90,7 @@ def stage_execution_connection_authorization(
         expected_port=snapshot.port,
         expected_database=snapshot.database,
         expected_revision=snapshot.connection_revision,
+        expected_tls_binding=snapshot.tls_binding,
     )
 
     # Policy is checked after the registered identity is locked.
@@ -108,8 +109,8 @@ def stage_execution_connection_authorization(
         ),
     )
 
-    policy.require_postgresql_trusted_ca_file(
-        settings.postgresql_verification_ssl_root_cert
+    from app.services.postgresql_tls_evidence import (
+        revalidate_postgresql_tls_snapshot,
     )
 
     approved_ip = policy.resolve_approved_postgresql_ip(
@@ -132,6 +133,12 @@ def stage_execution_connection_authorization(
     # Store only approved, non-secret destination evidence.
     # The execution ID is the database primary key: duplicates
     # must fail at flush rather than overwrite prior evidence.
+    revalidate_postgresql_tls_snapshot(
+        settings=settings,
+        verified_ca_sha256=current_identity.verified_ca_sha256,
+        expected_tls_binding=snapshot.tls_binding,
+    )
+
     evidence = DataQualityExecutionConnectionAuthorization(
         execution_id=execution_id,
         project_id=project_id,
@@ -141,6 +148,7 @@ def stage_execution_connection_authorization(
         authorized_port=current_identity.port,
         authorized_database=current_identity.database_name,
         authorized_ip=approved_ip,
+        authorized_ca_sha256=snapshot.tls_binding.ca_sha256,
         authorized_at=datetime.now(timezone.utc),
     )
 

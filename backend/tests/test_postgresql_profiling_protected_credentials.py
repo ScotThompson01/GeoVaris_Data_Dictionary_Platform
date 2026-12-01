@@ -6,9 +6,14 @@ The PostgreSQL driver is mocked for every profiling execution.
 
 from dataclasses import replace
 from unittest.mock import patch
+from app.connectors.database import postgresql_profiling as profiling
 
 import psycopg
 import pytest
+from pathlib import Path
+import hashlib
+from app.core.config import settings as tls_settings
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError, capture_postgresql_tls_binding
 from pydantic import SecretStr
 
 from app.connectors.database.base import DatabaseConnectionConfig
@@ -47,13 +52,13 @@ def protected_password():
 
 
 @pytest.fixture
-def arguments(config):
+def arguments(config, compatibility_tls):
     return {
         "config": config,
         "schema_name": "public",
         "object_name": "synthetic_customers",
         "field_name": "customer_id",
-        "ssl_root_cert": "/synthetic/trusted-ca.pem",
+        "tls_binding": compatibility_tls,
     }
 
 
@@ -67,11 +72,18 @@ def enabled(monkeypatch):
 
 
 @pytest.fixture
-def driver():
+def driver(compatibility_tls):
     with patch(DRIVER) as connect:
         connection = connect.return_value.__enter__.return_value
         cursor = connection.cursor.return_value.__enter__.return_value
         cursor.fetchone.return_value = (100, 5, 80)
+        def observe(**options):
+            if options.get("gssencmode") == "disable":
+                path = Path(options["sslrootcert"])
+                assert str(path) != compatibility_tls.ca_path
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == compatibility_tls.ca_sha256
+            return connect.return_value
+        connect.side_effect = observe
         yield connect, cursor
 
 
@@ -125,12 +137,11 @@ def test_protected_options_never_receive_plaintext(
     invoke, arguments, protected_password, enabled, driver
 ):
     connect, _ = driver
-    original = PostgreSQLConnector._connection_options
+    original = profiling.protected_postgresql_connection_options
 
     with patch.object(
-        PostgreSQLConnector,
-        "_connection_options",
-        autospec=True,
+        profiling,
+        "protected_postgresql_connection_options",
         side_effect=original,
     ) as options:
         invoke(
@@ -149,11 +160,11 @@ def test_plaintext_extracted_once_at_driver_boundary(
     connect, _ = driver
     events = []
     original_extract = SecretStr.get_secret_value
-    original_options = PostgreSQLConnector._connection_options
+    original_options = profiling.protected_postgresql_connection_options
 
-    def build_options(self, *args, **kwargs):
+    def build_options(*args, **kwargs):
         events.append("options")
-        return original_options(self, *args, **kwargs)
+        return original_options(*args, **kwargs)
 
     def extract(secret):
         assert secret is protected_password
@@ -168,8 +179,8 @@ def test_plaintext_extracted_once_at_driver_boundary(
     connect.side_effect = open_connection
 
     with patch.object(
-        PostgreSQLConnector,
-        "_connection_options",
+        profiling,
+        "protected_postgresql_connection_options",
         build_options,
     ):
         with patch.object(SecretStr, "get_secret_value", extract):
@@ -364,14 +375,14 @@ def test_protected_path_requires_explicit_certificate(
     invoke, arguments, protected_password, enabled, driver, certificate
 ):
     connect, _ = driver
-    arguments["ssl_root_cert"] = certificate
+    arguments["tls_binding"] = certificate
 
     with patch.object(
         SecretStr,
         "get_secret_value",
         side_effect=AssertionError("Unexpected extraction"),
     ) as extract:
-        with pytest.raises(ValueError):
+        with pytest.raises(PostgreSQLTLSBindingError):
             invoke(
                 **arguments,
                 protected_password=protected_password,
@@ -398,7 +409,8 @@ def test_protected_path_preserves_tls_and_read_only_options(
     assert options["host"] == "synthetic.invalid"
     assert options["hostaddr"] == "192.0.2.10"
     assert options["sslmode"] == "verify-full"
-    assert options["sslrootcert"] == "/synthetic/trusted-ca.pem"
+    assert options["sslrootcert"] != arguments["tls_binding"].ca_path
+    assert not Path(options["sslrootcert"]).exists()
     assert options["user"] == "synthetic_reader"
     assert options["options"] == "-c default_transaction_read_only=on"
 
@@ -469,6 +481,8 @@ def test_success_does_not_log_password(
 def test_legacy_password_remains_compatible(
     invoke, arguments, monkeypatch, driver
 ):
+    arguments.pop("tls_binding")
+    arguments["ssl_root_cert"] = "/synthetic/trusted-ca.pem"
     connect, _ = driver
 
     monkeypatch.setattr(
@@ -489,6 +503,8 @@ def test_legacy_password_remains_compatible(
 def test_legacy_password_omission_remains_compatible(
     invoke, arguments, driver
 ):
+    arguments.pop("tls_binding")
+    arguments["ssl_root_cert"] = "/synthetic/trusted-ca.pem"
     connect, _ = driver
 
     result = invoke(**arguments)
@@ -618,7 +634,7 @@ def test_supplemental_invalid_arguments_rejected(
         "get_secret_value",
         side_effect=AssertionError("Unexpected extraction"),
     ) as extract:
-        with pytest.raises(ValueError):
+        with pytest.raises(PostgreSQLTLSBindingError if field == "ssl_root_cert" else ValueError):
             invoke(
                 **arguments,
                 protected_password=protected_password,
@@ -706,7 +722,8 @@ def test_supplemental_tls_gss_and_pinned_address(
     assert options["sslmode"] == "verify-full"
     assert options["hostaddr"] == address
     assert options["host"] == "synthetic.invalid"
-    assert options["sslrootcert"] == "/synthetic/trusted-ca.pem"
+    assert options["sslrootcert"] != arguments["tls_binding"].ca_path
+    assert not Path(options["sslrootcert"]).exists()
     assert options["connect_timeout"] == 10
     assert options["options"] == "-c default_transaction_read_only=on"
     assert options["password"] == SYNTHETIC_PASSWORD
@@ -771,3 +788,10 @@ def test_supplemental_explicit_none_never_falls_back(
 
     extract.assert_not_called()
     connect.assert_not_called()
+
+@pytest.fixture
+def compatibility_tls(tmp_path, monkeypatch):
+    ca = tmp_path / "compatibility-ca.pem"
+    ca.write_bytes(b"synthetic compatibility CA")
+    monkeypatch.setattr(tls_settings, "postgresql_verification_ssl_root_cert", str(ca))
+    return capture_postgresql_tls_binding(settings=tls_settings)

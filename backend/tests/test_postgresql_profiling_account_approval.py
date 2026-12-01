@@ -7,6 +7,10 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
+from pathlib import Path
+import hashlib
+from app.core.config import settings as tls_settings
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError, capture_postgresql_tls_binding
 
 from app.connectors.database.base import DatabaseConnectionConfig
 from app.services import postgresql_profiling_account_approval as service
@@ -22,7 +26,7 @@ from app.services.postgresql_profiling_execution_policy import (
 
 
 @pytest.fixture
-def context(monkeypatch):
+def context(monkeypatch, compatibility_tls):
     source_id = uuid4()
     username = "readonly_user"
 
@@ -38,6 +42,7 @@ def context(monkeypatch):
     snapshot = PostgreSQLProfilingConnectionSnapshot(
         data_source_id=source_id,
         connection_revision=3,
+        tls_binding=compatibility_tls,
         config=config,
     )
 
@@ -571,3 +576,10 @@ def test_successful_lookup_does_not_log_account_metadata(
     context.db.flush.assert_not_called()
     context.db.commit.assert_not_called()
     context.db.rollback.assert_not_called()
+
+@pytest.fixture
+def compatibility_tls(tmp_path, monkeypatch):
+    ca = tmp_path / "compatibility-ca.pem"
+    ca.write_bytes(b"synthetic compatibility CA")
+    monkeypatch.setattr(tls_settings, "postgresql_verification_ssl_root_cert", str(ca))
+    return capture_postgresql_tls_binding(settings=tls_settings)

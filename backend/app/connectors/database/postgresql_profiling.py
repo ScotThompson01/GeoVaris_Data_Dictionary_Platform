@@ -1,5 +1,6 @@
 """Read-only aggregate profiling for PostgreSQL fields."""
 
+from contextlib import nullcontext
 from ipaddress import ip_address
 
 import psycopg
@@ -7,6 +8,17 @@ from psycopg import sql
 from pydantic import SecretStr
 
 from app.connectors.database.base import DatabaseConnectionConfig
+from app.connectors.database.postgresql_connector import (
+    _OmittedTLSBinding,
+    _TLS_BINDING_OMITTED,
+)
+from app.connectors.database.postgresql_protected_connection import (
+    protected_postgresql_connection_options,
+)
+from app.services.postgresql_tls_binding import (
+    PostgreSQLTLSBinding,
+    PostgreSQLTLSBindingError,
+)
 from app.core.config import settings
 from app.profiling.database_profile import DatabaseFieldProfile
 from app.services.postgresql_profiling_execution_policy import (
@@ -33,6 +45,9 @@ def profile_postgresql_field(
     password: str | None = None,
     statement_timeout_ms: int = 30000,
     ssl_root_cert: str | None = None,
+    tls_binding: PostgreSQLTLSBinding | None | _OmittedTLSBinding = (
+        _TLS_BINDING_OMITTED
+    ),
     protected_password: SecretStr | None | _OmittedProtectedPassword = (
         _PROTECTED_PASSWORD_OMITTED
     ),
@@ -48,7 +63,14 @@ def profile_postgresql_field(
     rejected without falling back to legacy authentication.
     """
 
-    if protected_password is not _PROTECTED_PASSWORD_OMITTED:
+    protected = protected_password is not _PROTECTED_PASSWORD_OMITTED
+
+    if not protected and tls_binding is not _TLS_BINDING_OMITTED:
+        raise PostgreSQLTLSBindingError(
+            "Protected PostgreSQL profiling credentials are required."
+        )
+
+    if protected:
         require_postgresql_profiling_execution_enabled(settings)
 
         if password is not None:
@@ -90,14 +112,9 @@ def profile_postgresql_field(
                 "Protected PostgreSQL profiling requires a pinned IP."
             ) from None
 
-        if (
-            type(ssl_root_cert) is not str
-            or not ssl_root_cert.strip()
-            or ssl_root_cert == "system"
-            or "\x00" in ssl_root_cert
-        ):
-            raise ValueError(
-                "Protected PostgreSQL profiling requires an explicit CA file."
+        if type(tls_binding) is not PostgreSQLTLSBinding:
+            raise PostgreSQLTLSBindingError(
+                "Trusted PostgreSQL TLS binding is required."
             )
 
         if (
@@ -156,38 +173,40 @@ def profile_postgresql_field(
             PostgreSQLConnector,
         )
 
-        connection_options = PostgreSQLConnector()._connection_options(
-            config,
-            password,
-            ssl_root_cert=ssl_root_cert,
+        options_context = (
+            protected_postgresql_connection_options(
+                config=config,
+                tls_binding=tls_binding,
+                ssl_root_cert=ssl_root_cert,
+            )
+            if protected
+            else nullcontext(PostgreSQLConnector()._connection_options(
+                config,
+                password,
+                ssl_root_cert=ssl_root_cert,
+            ))
         )
 
-        if protected_password is not _PROTECTED_PASSWORD_OMITTED:
-            # Keep plaintext out of the reusable connection-options
-            # dictionary and extract only for the driver invocation.
-            connection_options.pop("password", None)
-
-            # Prevent GSS encryption from taking precedence over TLS.
-            connection_options["gssencmode"] = "disable"
-
-            connection_context = psycopg.connect(
-                **connection_options,
-                password=protected_password.get_secret_value(),
-            )
-        else:
-            connection_context = psycopg.connect(**connection_options)
-
-        with connection_context as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SET TRANSACTION READ ONLY")
-
-                cursor.execute(
-                    "SELECT set_config('statement_timeout', %s, true)",
-                    (str(statement_timeout_ms),),
+        with options_context as connection_options:
+            if protected:
+                connection_context = psycopg.connect(
+                    **connection_options,
+                    password=protected_password.get_secret_value(),
                 )
+            else:
+                connection_context = psycopg.connect(**connection_options)
 
-                cursor.execute(query)
-                result = cursor.fetchone()
+            with connection_context as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET TRANSACTION READ ONLY")
+
+                    cursor.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        (str(statement_timeout_ms),),
+                    )
+
+                    cursor.execute(query)
+                    result = cursor.fetchone()
 
         if result is None:
             raise RuntimeError("Profiling returned no result.")

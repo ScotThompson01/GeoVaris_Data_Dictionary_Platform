@@ -131,13 +131,15 @@ def test_execution_denied_before_measurement_or_persistence():
     actor_user_id = uuid4()
     source_id = uuid4()
 
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="approved.internal",
             port=5432,
             database="approved_db",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
 
     denied = HTTPException(
@@ -343,6 +345,7 @@ def test_execution_measurement_uses_authorized_connection_configuration():
         connection_revision=7,
         is_verified=True,
         verified_at=datetime.now(timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     db = Mock()
@@ -355,8 +358,9 @@ def test_execution_measurement_uses_authorized_connection_configuration():
         "app.services.postgresql_verification_policy."
         "require_approved_postgresql_destination",
     ) as destination_policy, patch(
-        "app.services.postgresql_verification_policy."
-        "require_postgresql_trusted_ca_file",
+        "app.services.postgresql_execution_authorization."
+        "capture_verified_postgresql_tls_binding",
+        return_value=TLS_BINDING,
     ) as ca_policy, patch(
         "app.services.postgresql_verification_policy."
         "resolve_approved_postgresql_ip",
@@ -697,13 +701,15 @@ def test_execution_revalidates_registered_revision_before_recording():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     current_identity = SimpleNamespace(
         data_source_id=source_id,
@@ -713,12 +719,16 @@ def test_execution_revalidates_registered_revision_before_recording():
         connection_revision=7,
         is_verified=True,
         verified_at=datetime.now(timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.return_value = (
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = (
         current_identity
     )
 
@@ -765,7 +775,7 @@ def test_execution_revalidates_registered_revision_before_recording():
         reservations=reservations,
     )
 
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.assert_called_once()
     stage.assert_called_once_with(
         db,
         execution=execution,
@@ -826,13 +836,15 @@ def test_execution_revalidation_uses_authorized_destination_snapshot():
         port=9999,
         database="untrusted",
     )
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     assert caller_config.host != snapshot.config.host
 
@@ -844,7 +856,10 @@ def test_execution_revalidation_uses_authorized_destination_snapshot():
     completed_at = datetime.now(timezone.utc)
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
 
     with patch(
@@ -892,6 +907,7 @@ def test_execution_revalidation_uses_authorized_destination_snapshot():
         expected_port=5432,
         expected_database="client_data",
         expected_revision=7,
+        expected_tls_binding=snapshot.tls_binding,
     )
     stage.assert_called_once_with(
         db,
@@ -945,13 +961,15 @@ def test_execution_revalidation_occurs_before_success_record():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     measurement = SimpleNamespace(
         total_count=10,
@@ -961,7 +979,10 @@ def test_execution_revalidation_occurs_before_success_record():
     completed_at = datetime.now(timezone.utc)
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
 
     calls = []
@@ -975,6 +996,7 @@ def test_execution_revalidation_occurs_before_success_record():
             "expected_port": 5432,
             "expected_database": "client_data",
             "expected_revision": 7,
+            "expected_tls_binding": snapshot.tls_binding,
         }
 
     def stage_outcome(*args, **kwargs):
@@ -1080,13 +1102,15 @@ def test_execution_rejects_changed_connection_before_recording():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     registered_connection = SimpleNamespace(
         data_source_id=source_id,
@@ -1099,9 +1123,12 @@ def test_execution_rejects_changed_connection_before_recording():
     )
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.return_value = (
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = (
         registered_connection
     )
 
@@ -1149,8 +1176,8 @@ def test_execution_rejects_changed_connection_before_recording():
         reservations=reservations,
     )
 
-    db.query.return_value.filter.return_value.with_for_update.assert_called_once()
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.assert_called_once()
 
     stage.assert_not_called()
     db.add.assert_not_called()
@@ -1203,13 +1230,15 @@ def test_execution_rejects_revoked_verification_before_recording():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     registered_connection = SimpleNamespace(
         data_source_id=source_id,
@@ -1222,9 +1251,12 @@ def test_execution_rejects_revoked_verification_before_recording():
     )
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.return_value = (
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = (
         registered_connection
     )
 
@@ -1272,8 +1304,8 @@ def test_execution_rejects_revoked_verification_before_recording():
         reservations=reservations,
     )
 
-    db.query.return_value.filter.return_value.with_for_update.assert_called_once()
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.assert_called_once()
 
     stage.assert_not_called()
     db.add.assert_not_called()
@@ -1326,21 +1358,26 @@ def test_execution_revalidation_failure_never_records_success():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="database.internal",
             port=5432,
             database="client_data",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
 
     db = Mock()
-    db.scalar.return_value = ownership
+    db.scalar.side_effect = [
+        ownership,
+        synthetic_execution_evidence(ownership, snapshot),
+    ]
     db.scalars.return_value.all.return_value = reservations
 
     # Real revalidation query finds no registered connection.
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.return_value = None
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = None
 
     with patch(
         "app.services.data_quality_execution_protected_success."
@@ -1386,11 +1423,83 @@ def test_execution_revalidation_failure_never_records_success():
         reservations=reservations,
     )
 
-    db.query.return_value.filter.return_value.with_for_update.assert_called_once()
-    db.query.return_value.filter.return_value.with_for_update.return_value.one_or_none.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.assert_called_once()
+    db.query.return_value.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.assert_called_once()
 
     stage.assert_not_called()
     db.add.assert_not_called()
     db.flush.assert_not_called()
     db.commit.assert_not_called()
     db.delete.assert_not_called()
+
+
+# Synthetic TLS evidence for offline authorization tests.
+import pytest
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+
+TLS_DIGEST = "a" * 64
+TLS_BINDING = PostgreSQLTLSBinding(
+    ca_path="/synthetic/ca.pem",
+    ca_sha256=TLS_DIGEST,
+)
+
+
+@pytest.fixture(autouse=True)
+def synthetic_tls_configuration(tmp_path, monkeypatch):
+    import hashlib
+    from app.core.config import settings
+
+    global TLS_DIGEST, TLS_BINDING
+
+    ca = tmp_path / "synthetic-ca.pem"
+    content = b"synthetic offline authorization CA bytes"
+    ca.write_bytes(content)
+
+    TLS_DIGEST = hashlib.sha256(content).hexdigest()
+    TLS_BINDING = PostgreSQLTLSBinding(
+        ca_path=str(ca),
+        ca_sha256=TLS_DIGEST,
+    )
+
+    monkeypatch.setattr(
+        settings, "postgresql_verification_enabled", True
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_ssl_root_cert",
+        str(ca),
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_allowed_destinations",
+        "database.internal:5432,synthetic.example.invalid:5432",
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_allowed_ip_networks",
+        "192.0.2.0/24,10.0.0.0/8",
+    )
+
+
+from app.services.postgresql_execution_authorization import (
+    PostgreSQLExecutionConnectionSnapshot,
+)
+
+def synthetic_execution_evidence(
+    ownership, snapshot
+):
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+
+    return SimpleNamespace(
+        execution_id=ownership.execution_id,
+        project_id=ownership.project_id,
+        data_source_id=ownership.data_source_id,
+        connection_revision=snapshot.connection_revision,
+        authorized_host=snapshot.config.host,
+        authorized_port=snapshot.config.port,
+        authorized_database=snapshot.config.database,
+        authorized_ip=snapshot.config.host_address,
+        authorized_ca_sha256=snapshot.tls_binding.ca_sha256,
+        authorized_at=datetime.now(timezone.utc),
+    )

@@ -4,6 +4,12 @@ This module does not connect to client databases or persist credentials.
 """
 
 from app.models.postgresql_connection_identity import PostgreSQLConnectionIdentity
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+from app.services.postgresql_tls_evidence import (
+    capture_verified_postgresql_tls_binding,
+    revalidate_postgresql_tls_snapshot,
+    revalidate_postgresql_tls_evidence,
+)
 
 
 class PostgreSQLExecutionAuthorizationError(ValueError):
@@ -24,7 +30,7 @@ def authorize_postgresql_execution_connection(
             "Registered PostgreSQL connection not found."
         )
 
-    if not identity.is_verified or identity.verified_at is None:
+    if identity.is_verified is not True or identity.verified_at is None:
         raise PostgreSQLExecutionAuthorizationError(
             "PostgreSQL connection verification is required before execution."
         )
@@ -46,12 +52,9 @@ def authorize_postgresql_execution_connection(
         allowed_destinations=settings.postgresql_verification_allowed_destinations,
     )
 
-    from app.services.postgresql_verification_policy import (
-        require_postgresql_trusted_ca_file,
-    )
-
-    require_postgresql_trusted_ca_file(
-        settings.postgresql_verification_ssl_root_cert
+    tls_binding = capture_verified_postgresql_tls_binding(
+        settings=settings,
+        verified_ca_sha256=identity.verified_ca_sha256,
     )
 
     from app.services.postgresql_verification_policy import (
@@ -76,10 +79,11 @@ def authorize_postgresql_execution_connection(
             host_address=approved_ip,
         ),
         connection_revision=identity.connection_revision,
+        tls_binding=tls_binding,
     )
 
 
-def revalidate_postgresql_execution_connection(
+def _lock_and_validate_postgresql_execution_identity(
     db,
     *,
     data_source_id,
@@ -94,6 +98,10 @@ def revalidate_postgresql_execution_connection(
         .filter(
             PostgreSQLConnectionIdentity.data_source_id == data_source_id
         )
+        .execution_options(
+            populate_existing=True,
+            autoflush=False,
+        )
         .with_for_update()
         .one_or_none()
     )
@@ -104,7 +112,8 @@ def revalidate_postgresql_execution_connection(
         )
 
     if (
-        current_identity.host != expected_host
+        current_identity.data_source_id != data_source_id
+        or current_identity.host != expected_host
         or current_identity.port != expected_port
         or current_identity.database_name != expected_database
         or current_identity.connection_revision != expected_revision
@@ -114,7 +123,7 @@ def revalidate_postgresql_execution_connection(
         )
 
     if (
-        not current_identity.is_verified
+        current_identity.is_verified is not True
         or current_identity.verified_at is None
     ):
         raise PostgreSQLExecutionAuthorizationError(
@@ -122,6 +131,83 @@ def revalidate_postgresql_execution_connection(
         )
 
     return current_identity
+
+
+def revalidate_postgresql_execution_connection(
+    db,
+    *,
+    data_source_id,
+    expected_host,
+    expected_port,
+    expected_database,
+    expected_revision,
+    expected_tls_binding: PostgreSQLTLSBinding,
+):
+    """Revalidate the original immutable execution TLS snapshot."""
+    from app.core.config import settings
+    from app.services.postgresql_verification_policy import (
+        require_postgresql_verification_configuration,
+    )
+
+    current_identity = _lock_and_validate_postgresql_execution_identity(
+        db,
+        data_source_id=data_source_id,
+        expected_host=expected_host,
+        expected_port=expected_port,
+        expected_database=expected_database,
+        expected_revision=expected_revision,
+    )
+
+    require_postgresql_verification_configuration(settings)
+
+    revalidate_postgresql_tls_snapshot(
+        settings=settings,
+        verified_ca_sha256=current_identity.verified_ca_sha256,
+        expected_tls_binding=expected_tls_binding,
+    )
+
+    return current_identity
+
+
+def revalidate_postgresql_execution_connection_evidence(
+    db,
+    *,
+    data_source_id,
+    expected_host,
+    expected_port,
+    expected_database,
+    expected_revision,
+    authorized_ca_sha256,
+):
+    """Check current trust against persisted authorization evidence.
+
+    This is not runtime admission or historical connection proof.
+    """
+    from app.core.config import settings
+    from app.services.postgresql_verification_policy import (
+        require_postgresql_verification_configuration,
+    )
+
+    current_identity = _lock_and_validate_postgresql_execution_identity(
+        db,
+        data_source_id=data_source_id,
+        expected_host=expected_host,
+        expected_port=expected_port,
+        expected_database=expected_database,
+        expected_revision=expected_revision,
+    )
+
+    require_postgresql_verification_configuration(settings)
+
+    revalidate_postgresql_tls_evidence(
+        settings=settings,
+        verified_ca_sha256=current_identity.verified_ca_sha256,
+        authorized_ca_sha256=authorized_ca_sha256,
+    )
+
+    return current_identity
+
+
 from dataclasses import dataclass
 
 from app.connectors.database.base import DatabaseConnectionConfig
@@ -133,6 +219,7 @@ class PostgreSQLExecutionConnectionSnapshot:
 
     config: DatabaseConnectionConfig
     connection_revision: int
+    tls_binding: PostgreSQLTLSBinding
 
     @property
     def host(self):

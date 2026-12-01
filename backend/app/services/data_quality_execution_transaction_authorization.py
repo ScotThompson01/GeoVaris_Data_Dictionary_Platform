@@ -25,7 +25,7 @@ from app.models.data_quality_workload_ownership import (
     DataQualityWorkloadOwnership,
 )
 from app.services.postgresql_execution_authorization import (
-    revalidate_postgresql_execution_connection,
+    revalidate_postgresql_execution_connection_evidence,
 )
 
 
@@ -60,6 +60,10 @@ def validate_locked_execution_connection_authorization(
         .where(
             DataQualityWorkloadOwnership.execution_id == execution_id,
             DataQualityWorkloadOwnership.project_id == project_id,
+        )
+        .execution_options(
+            populate_existing=True,
+            autoflush=False,
         )
         .with_for_update()
     )
@@ -97,6 +101,10 @@ def validate_locked_execution_connection_authorization(
             == project_id,
             DataQualityExecutionConnectionAuthorization.data_source_id
             == data_source_id,
+        )
+        .execution_options(
+            populate_existing=True,
+            autoflush=False,
         )
         .with_for_update()
     )
@@ -137,13 +145,14 @@ def validate_locked_execution_connection_authorization(
             "Persisted authorization address is invalid."
         ) from exc
 
-    current_identity = revalidate_postgresql_execution_connection(
+    current_identity = revalidate_postgresql_execution_connection_evidence(
         db,
         data_source_id=data_source_id,
         expected_host=evidence.authorized_host,
         expected_port=evidence.authorized_port,
         expected_database=evidence.authorized_database,
         expected_revision=revision,
+        authorized_ca_sha256=evidence.authorized_ca_sha256,
     )
 
     if (

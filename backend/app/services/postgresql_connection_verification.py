@@ -7,9 +7,12 @@ from sqlalchemy.orm import Session
 
 from app.connectors.database.base import DatabaseConnectionConfig
 from app.core.config import settings
+from app.services.postgresql_tls_binding import (
+    PostgreSQLTLSBindingError,
+    capture_postgresql_tls_binding,
+)
 from app.services.postgresql_verification_policy import (
     require_approved_postgresql_destination,
-    require_postgresql_trusted_ca_file,
     require_postgresql_verification_configuration,
     resolve_approved_postgresql_ip,
 )
@@ -72,9 +75,9 @@ def verify_postgresql_connection(
         ),
     )
 
-    # Reject missing or unreadable CA files before network access.
-    require_postgresql_trusted_ca_file(
-        settings.postgresql_verification_ssl_root_cert
+    # Bind verification to the exact configured CA contents.
+    tls_binding = capture_postgresql_tls_binding(
+        settings=settings,
     )
 
     # Resolve once and authorize every returned destination IP.
@@ -91,10 +94,11 @@ def verify_postgresql_connection(
 
     config = replace(config, host_address=approved_ip)
 
+    # The protected connector owns the private CA and driver lifecycle.
     PostgreSQLConnector().validate_connection(
         config,
         password=password,
-        ssl_root_cert=settings.postgresql_verification_ssl_root_cert,
+        tls_binding=tls_binding,
     )
 
     # Lock and recheck the destination before recording verification.
@@ -103,6 +107,10 @@ def verify_postgresql_connection(
             db.query(PostgreSQLConnectionIdentity)
             .filter(
                 PostgreSQLConnectionIdentity.data_source_id == data_source_id
+            )
+            .execution_options(
+                populate_existing=True,
+                autoflush=False,
             )
             .with_for_update()
             .one_or_none()
@@ -119,6 +127,26 @@ def verify_postgresql_connection(
                 "Registered PostgreSQL destination changed during verification."
             )
 
+        # Do not record verification against a changed trust configuration.
+        current_tls_binding = capture_postgresql_tls_binding(
+            settings=settings,
+        )
+
+        if current_tls_binding != tls_binding:
+            raise PostgreSQLTLSBindingError(
+                "Trusted PostgreSQL TLS configuration changed during verification."
+            )
+
+        # Invalidate revision-bound approvals when previously verified
+        # trust changes, including legacy verification without evidence.
+        if (
+            current_identity.is_verified is True
+            and current_identity.verified_ca_sha256
+            != tls_binding.ca_sha256
+        ):
+            current_identity.connection_revision += 1
+
+        current_identity.verified_ca_sha256 = tls_binding.ca_sha256
         current_identity.is_verified = True
         current_identity.verified_at = datetime.now(timezone.utc)
 

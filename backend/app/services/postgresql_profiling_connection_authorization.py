@@ -19,6 +19,11 @@ from app.models.postgresql_connection_identity import (
     PostgreSQLConnectionIdentity,
 )
 from app.services import postgresql_verification_policy as policy
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+from app.services.postgresql_tls_evidence import (
+    capture_verified_postgresql_tls_binding,
+    revalidate_postgresql_tls_snapshot,
+)
 from app.services.postgresql_profiling_execution_policy import (
     require_postgresql_profiling_execution_enabled,
 )
@@ -38,6 +43,7 @@ class PostgreSQLProfilingConnectionSnapshot:
     data_source_id: UUID
     connection_revision: int
     config: DatabaseConnectionConfig
+    tls_binding: PostgreSQLTLSBinding
 
 
 def authorize_postgresql_profiling_connection(
@@ -123,8 +129,9 @@ def authorize_postgresql_profiling_connection(
         ),
     )
 
-    policy.require_postgresql_trusted_ca_file(
-        settings.postgresql_verification_ssl_root_cert
+    tls_binding = capture_verified_postgresql_tls_binding(
+        settings=settings,
+        verified_ca_sha256=identity.verified_ca_sha256,
     )
 
     approved_ip = policy.resolve_approved_postgresql_ip(
@@ -138,6 +145,7 @@ def authorize_postgresql_profiling_connection(
     return PostgreSQLProfilingConnectionSnapshot(
         data_source_id=data_source_id,
         connection_revision=revision,
+        tls_binding=tls_binding,
         config=DatabaseConnectionConfig(
             host=host,
             port=port,
@@ -317,8 +325,10 @@ def revalidate_postgresql_profiling_connection(
         ),
     )
 
-    policy.require_postgresql_trusted_ca_file(
-        settings.postgresql_verification_ssl_root_cert
+    revalidate_postgresql_tls_snapshot(
+        settings=settings,
+        verified_ca_sha256=current_identity.verified_ca_sha256,
+        expected_tls_binding=snapshot.tls_binding,
     )
 
     approved_ip = policy.resolve_approved_postgresql_ip(

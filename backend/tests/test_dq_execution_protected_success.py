@@ -53,13 +53,15 @@ def make_context():
             capacity_control_id=source.id,
         ),
     ]
-    snapshot = SimpleNamespace(
+    snapshot = PostgreSQLExecutionConnectionSnapshot(
         config=SimpleNamespace(
             host="approved.internal",
             port=5432,
             database="approved_db",
+            host_address="192.0.2.10",
         ),
         connection_revision=7,
+        tls_binding=TLS_BINDING,
     )
     return SimpleNamespace(
         project_id=project_id,
@@ -99,7 +101,10 @@ def invoke(db, ctx):
 def test_protection_and_connection_checks_precede_outcome_staging():
     ctx = make_context()
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
     calls = []
 
@@ -142,6 +147,7 @@ def test_protection_and_connection_checks_precede_outcome_staging():
         expected_port=5432,
         expected_database="approved_db",
         expected_revision=7,
+        expected_tls_binding=ctx.snapshot.tls_binding,
     )
     stage.assert_called_once_with(
         db,
@@ -162,7 +168,10 @@ def test_nonreserved_ownership_blocks_success(state):
     ctx = make_context()
     ctx.ownership.ownership_state = state
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
 
     with patch(
@@ -191,7 +200,10 @@ def test_mismatched_source_blocks_revalidation_and_staging():
     ctx = make_context()
     ctx.ownership.data_source_id = uuid4()
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
 
     with patch(
@@ -218,7 +230,10 @@ def test_mismatched_source_blocks_revalidation_and_staging():
 def test_connection_revalidation_failure_prevents_success():
     ctx = make_context()
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
     original_error = ValueError("Connection verification revoked")
 
@@ -324,7 +339,10 @@ def test_nonreserved_reservation_blocks_success(reservation_state):
     ctx.reservations[0].reservation_state = reservation_state
 
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
 
     with patch(
@@ -358,7 +376,10 @@ def test_ownership_identity_mismatch_blocks_success(field):
     setattr(ctx.ownership, field, uuid4())
 
     db = Mock()
-    db.scalar.return_value = ctx.ownership
+    db.scalar.side_effect = [
+        ctx.ownership,
+        synthetic_execution_evidence(ctx.ownership, ctx.snapshot),
+    ]
     db.scalars.return_value.all.return_value = ctx.reservations
 
     with patch(
@@ -414,8 +435,13 @@ def test_protected_success_uses_coordinated_lock_before_workload_and_connection(
     db = Mock()
 
     def load_ownership(*args, **kwargs):
-        events.append("ownership")
-        return ctx.ownership
+        if "ownership" not in events:
+            events.append("ownership")
+            return ctx.ownership
+        events.append("authorization_evidence")
+        return synthetic_execution_evidence(
+            ctx.ownership, ctx.snapshot
+        )
 
     def load_reservations(*args, **kwargs):
         events.append("reservations")
@@ -457,6 +483,7 @@ def test_protected_success_uses_coordinated_lock_before_workload_and_connection(
         "ownership",
         "reservations",
         "validate_workload",
+        "authorization_evidence",
         "connection",
         "stage_success",
     ]
@@ -470,4 +497,105 @@ def test_protected_success_uses_coordinated_lock_before_workload_and_connection(
     )
 
     db.commit.assert_not_called()
+    db.delete.assert_not_called()
+
+
+# Synthetic TLS evidence for offline authorization tests.
+import pytest
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+
+TLS_DIGEST = "a" * 64
+TLS_BINDING = PostgreSQLTLSBinding(
+    ca_path="/synthetic/ca.pem",
+    ca_sha256=TLS_DIGEST,
+)
+
+
+from app.services.postgresql_execution_authorization import (
+    PostgreSQLExecutionConnectionSnapshot,
+)
+
+def synthetic_execution_evidence(
+    ownership, snapshot
+):
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+
+    return SimpleNamespace(
+        execution_id=ownership.execution_id,
+        project_id=ownership.project_id,
+        data_source_id=ownership.data_source_id,
+        connection_revision=snapshot.connection_revision,
+        authorized_host=snapshot.config.host,
+        authorized_port=snapshot.config.port,
+        authorized_database=snapshot.config.database,
+        authorized_ip=snapshot.config.host_address,
+        authorized_ca_sha256=snapshot.tls_binding.ca_sha256,
+        authorized_at=datetime.now(timezone.utc),
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("missing", None),
+        ("execution_id", None),
+        ("project_id", None),
+        ("data_source_id", None),
+        ("connection_revision", 8),
+        ("connection_revision", True),
+        ("authorized_host", "wrong.invalid"),
+        ("authorized_port", 5433),
+        ("authorized_database", "wrong_database"),
+        ("authorized_ip", "192.0.2.99"),
+        ("authorized_ca_sha256", None),
+        ("authorized_ca_sha256", "b" * 64),
+        ("authorized_at", None),
+        ("authorized_at", datetime(2026, 1, 1)),
+    ],
+)
+def test_protected_success_rejects_mismatched_persisted_evidence(
+    field, value
+):
+    ctx = make_context()
+    evidence = synthetic_execution_evidence(
+        ctx.ownership, ctx.snapshot
+    )
+
+    if field == "missing":
+        evidence = None
+    else:
+        setattr(evidence, field, value)
+
+    db = Mock()
+    db.scalar.side_effect = [ctx.ownership, evidence]
+    db.scalars.return_value.all.return_value = ctx.reservations
+
+    module = (
+        "app.services.data_quality_execution_protected_success."
+    )
+
+    with patch(
+        module + "_lock_authorized_protected_start",
+        return_value=(
+            ctx.execution, ctx.source_id,
+            ctx.installation, ctx.source
+        ),
+    ), patch(
+        module + "validate_protected_workload",
+    ), patch(
+        module + "revalidate_postgresql_execution_connection",
+    ) as revalidate, patch(
+        module + "stage_successful_execution_outcome",
+    ) as stage:
+        with pytest.raises(
+            ValueError, match="Persisted protected execution"
+        ):
+            invoke(db, ctx)
+
+    revalidate.assert_not_called()
+    stage.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+    db.flush.assert_not_called()
     db.delete.assert_not_called()

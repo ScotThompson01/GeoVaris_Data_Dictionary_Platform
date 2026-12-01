@@ -46,6 +46,7 @@ def make_context(monkeypatch):
         authorized_port=5432,
         authorized_database="approved_database",
         authorized_ip="192.0.2.10",
+        authorized_ca_sha256="a" * 64,
         authorized_at=timestamp,
     )
 
@@ -65,7 +66,7 @@ def make_context(monkeypatch):
     revalidator = Mock(return_value=current)
     monkeypatch.setattr(
         module,
-        "revalidate_postgresql_execution_connection",
+        "revalidate_postgresql_execution_connection_evidence",
         revalidator,
     )
 
@@ -130,6 +131,7 @@ def test_valid_authorization_returns_source_and_revision(monkeypatch):
         expected_port=context["evidence"].authorized_port,
         expected_database=context["evidence"].authorized_database,
         expected_revision=3,
+        authorized_ca_sha256=context["evidence"].authorized_ca_sha256,
     )
 
     assert_no_transaction_or_source_actions(context)

@@ -32,6 +32,7 @@ from app.services.postgresql_connection_verification import (
 from app.services.postgresql_verification_policy import (
     PostgreSQLVerificationPolicyError,
 )
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError
 
 router = APIRouter()
 
@@ -179,6 +180,7 @@ def put_postgresql_connection_identity(
             identity.connection_revision += 1
             identity.is_verified = False
             identity.verified_at = None
+            identity.verified_ca_sha256 = None
 
     db.commit()
     db.refresh(identity)
@@ -256,7 +258,10 @@ def verify_postgresql_connection_route(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="PostgreSQL connection identity not registered.",
         ) from None
-    except PostgreSQLVerificationPolicyError:
+    except (
+        PostgreSQLVerificationPolicyError,
+        PostgreSQLTLSBindingError,
+    ):
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

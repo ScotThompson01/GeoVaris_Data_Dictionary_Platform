@@ -147,6 +147,7 @@ def test_invalid_workload_ownership_rejected_under_lock(
             host_address="192.0.2.10",
         ),
         connection_revision=1,
+        tls_binding=TLS_BINDING,
     )
 
     with pytest.raises(ValueError):
@@ -220,6 +221,7 @@ def test_registered_connection_change_rejected_under_lock(
         connection_revision=1,
         is_verified=True,
         verified_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     if invalid_connection == "missing":
@@ -245,13 +247,14 @@ def test_registered_connection_change_rejected_under_lock(
             host_address="192.0.2.10",
         ),
         connection_revision=1,
+        tls_binding=TLS_BINDING,
     )
 
     ownership_query = Mock()
     ownership_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = ownership
 
     connection_query = Mock()
-    connection_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = connection
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = connection
 
     db = Mock()
 
@@ -275,7 +278,7 @@ def test_registered_connection_change_rejected_under_lock(
 
     assert db.query.call_count == 2
     ownership_query.filter.return_value.with_for_update.assert_called_once_with()
-    connection_query.filter.return_value.with_for_update.assert_called_once_with()
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.assert_called_once_with()
 
     db.add.assert_not_called()
     db.flush.assert_not_called()
@@ -336,6 +339,7 @@ def test_postgresql_policy_failure_blocks_authorization_staging(
         connection_revision=1,
         is_verified=True,
         verified_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     snapshot = PostgreSQLExecutionConnectionSnapshot(
@@ -348,13 +352,14 @@ def test_postgresql_policy_failure_blocks_authorization_staging(
             host_address="192.0.2.10",
         ),
         connection_revision=1,
+        tls_binding=TLS_BINDING,
     )
 
     ownership_query = Mock()
     ownership_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = ownership
 
     connection_query = Mock()
-    connection_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = connection
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = connection
 
     db = Mock()
 
@@ -371,14 +376,14 @@ def test_postgresql_policy_failure_blocks_authorization_staging(
         "configuration":
             "require_postgresql_verification_configuration",
         "destination": "require_approved_postgresql_destination",
-        "trusted_ca": "require_postgresql_trusted_ca_file",
+        "trusted_ca": "revalidate_postgresql_tls_snapshot",
         "dns_rejected": "resolve_approved_postgresql_ip",
     }
 
     functions = {
         "require_postgresql_verification_configuration": Mock(),
         "require_approved_postgresql_destination": Mock(),
-        "require_postgresql_trusted_ca_file": Mock(),
+        "revalidate_postgresql_tls_snapshot": Mock(),
         "resolve_approved_postgresql_ip": Mock(
             return_value="192.0.2.10"
         ),
@@ -397,7 +402,13 @@ def test_postgresql_policy_failure_blocks_authorization_staging(
 
     # Mock every policy operation: no real DNS or filesystem access.
     for name, function in functions.items():
-        monkeypatch.setattr(policy, name, function)
+        if name == "revalidate_postgresql_tls_snapshot":
+            from app.services import postgresql_execution_authorization
+            monkeypatch.setattr(
+                postgresql_execution_authorization, name, function
+            )
+        else:
+            monkeypatch.setattr(policy, name, function)
 
     with pytest.raises(ValueError):
         stage_execution_connection_authorization(
@@ -410,7 +421,7 @@ def test_postgresql_policy_failure_blocks_authorization_staging(
 
     assert db.query.call_count == 2
     ownership_query.filter.return_value.with_for_update.assert_called_once_with()
-    connection_query.filter.return_value.with_for_update.assert_called_once_with()
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.assert_called_once_with()
 
     if failure == "dns_changed":
         functions["resolve_approved_postgresql_ip"].assert_called_once()
@@ -467,6 +478,7 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
         connection_revision=1,
         is_verified=True,
         verified_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     snapshot = PostgreSQLExecutionConnectionSnapshot(
@@ -479,13 +491,14 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
             host_address="192.0.2.10",
         ),
         connection_revision=1,
+        tls_binding=TLS_BINDING,
     )
 
     ownership_query = Mock()
     ownership_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = ownership
 
     connection_query = Mock()
-    connection_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = connection
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = connection
 
     db = Mock()
 
@@ -501,7 +514,7 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
     policy_checks = {
         "require_postgresql_verification_configuration": Mock(),
         "require_approved_postgresql_destination": Mock(),
-        "require_postgresql_trusted_ca_file": Mock(),
+        "revalidate_postgresql_tls_snapshot": Mock(),
         "resolve_approved_postgresql_ip": Mock(
             return_value="192.0.2.10"
         ),
@@ -509,7 +522,13 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
 
     # Prevent any real certificate reads or DNS resolution.
     for name, check in policy_checks.items():
-        monkeypatch.setattr(policy, name, check)
+        if name == "revalidate_postgresql_tls_snapshot":
+            from app.services import postgresql_execution_authorization
+            monkeypatch.setattr(
+                postgresql_execution_authorization, name, check
+            )
+        else:
+            monkeypatch.setattr(policy, name, check)
 
     before = datetime.now(timezone.utc)
 
@@ -535,6 +554,7 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
     assert evidence.authorized_port == 5432
     assert evidence.authorized_database == "synthetic_test"
     assert evidence.authorized_ip == "192.0.2.10"
+    assert evidence.authorized_ca_sha256 == TLS_DIGEST
 
     assert isinstance(evidence.authorized_at, datetime)
     assert evidence.authorized_at.tzinfo is not None
@@ -542,10 +562,13 @@ def test_approved_connection_evidence_staged_without_commit(monkeypatch):
 
     assert db.query.call_count == 2
     ownership_query.filter.return_value.with_for_update.assert_called_once_with()
-    connection_query.filter.return_value.with_for_update.assert_called_once_with()
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.assert_called_once_with()
 
-    for check in policy_checks.values():
-        check.assert_called_once()
+    for name, check in policy_checks.items():
+        if name == "require_postgresql_verification_configuration":
+            assert check.call_count == 2
+        else:
+            check.assert_called_once()
 
     db.add.assert_called_once_with(evidence)
     db.flush.assert_called_once_with()
@@ -615,6 +638,7 @@ def test_duplicate_authorization_evidence_propagates_integrity_error(
         connection_revision=1,
         is_verified=True,
         verified_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        verified_ca_sha256=TLS_DIGEST,
     )
 
     snapshot = PostgreSQLExecutionConnectionSnapshot(
@@ -627,13 +651,14 @@ def test_duplicate_authorization_evidence_propagates_integrity_error(
             host_address="192.0.2.10",
         ),
         connection_revision=1,
+        tls_binding=TLS_BINDING,
     )
 
     ownership_query = Mock()
     ownership_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = ownership
 
     connection_query = Mock()
-    connection_query.filter.return_value.with_for_update.return_value.one_or_none.return_value = connection
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.return_value.one_or_none.return_value = connection
 
     db = Mock()
 
@@ -649,14 +674,20 @@ def test_duplicate_authorization_evidence_propagates_integrity_error(
     policy_checks = {
         "require_postgresql_verification_configuration": Mock(),
         "require_approved_postgresql_destination": Mock(),
-        "require_postgresql_trusted_ca_file": Mock(),
+        "revalidate_postgresql_tls_snapshot": Mock(),
         "resolve_approved_postgresql_ip": Mock(
             return_value="192.0.2.10"
         ),
     }
 
     for name, check in policy_checks.items():
-        monkeypatch.setattr(policy, name, check)
+        if name == "revalidate_postgresql_tls_snapshot":
+            from app.services import postgresql_execution_authorization
+            monkeypatch.setattr(
+                postgresql_execution_authorization, name, check
+            )
+        else:
+            monkeypatch.setattr(policy, name, check)
 
     db.flush.side_effect = IntegrityError(
         "synthetic insert",
@@ -676,10 +707,13 @@ def test_duplicate_authorization_evidence_propagates_integrity_error(
     assert db.query.call_count == 2
 
     ownership_query.filter.return_value.with_for_update.assert_called_once_with()
-    connection_query.filter.return_value.with_for_update.assert_called_once_with()
+    connection_query.filter.return_value.execution_options.return_value.with_for_update.assert_called_once_with()
 
-    for check in policy_checks.values():
-        check.assert_called_once()
+    for name, check in policy_checks.items():
+        if name == "require_postgresql_verification_configuration":
+            assert check.call_count == 2
+        else:
+            check.assert_called_once()
 
     db.add.assert_called_once()
     evidence = db.add.call_args.args[0]
@@ -696,3 +730,51 @@ def test_duplicate_authorization_evidence_propagates_integrity_error(
     db.rollback.assert_not_called()
     db.delete.assert_not_called()
     db.merge.assert_not_called()
+
+
+# Synthetic TLS evidence for offline authorization tests.
+import pytest
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+
+TLS_DIGEST = "a" * 64
+TLS_BINDING = PostgreSQLTLSBinding(
+    ca_path="/synthetic/ca.pem",
+    ca_sha256=TLS_DIGEST,
+)
+
+
+@pytest.fixture(autouse=True)
+def synthetic_tls_configuration(tmp_path, monkeypatch):
+    import hashlib
+    from app.core.config import settings
+
+    global TLS_DIGEST, TLS_BINDING
+
+    ca = tmp_path / "synthetic-ca.pem"
+    content = b"synthetic offline authorization CA bytes"
+    ca.write_bytes(content)
+
+    TLS_DIGEST = hashlib.sha256(content).hexdigest()
+    TLS_BINDING = PostgreSQLTLSBinding(
+        ca_path=str(ca),
+        ca_sha256=TLS_DIGEST,
+    )
+
+    monkeypatch.setattr(
+        settings, "postgresql_verification_enabled", True
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_ssl_root_cert",
+        str(ca),
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_allowed_destinations",
+        "database.internal:5432,synthetic.example.invalid:5432",
+    )
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_allowed_ip_networks",
+        "192.0.2.0/24,10.0.0.0/8",
+    )

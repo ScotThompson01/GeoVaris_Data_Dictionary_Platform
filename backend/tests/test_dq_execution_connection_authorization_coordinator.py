@@ -34,6 +34,7 @@ def make_context(monkeypatch):
             host_address="192.0.2.10",
         ),
         connection_revision=3,
+        tls_binding=TLS_BINDING,
     )
 
     evidence = SimpleNamespace(
@@ -318,6 +319,7 @@ def test_invalid_snapshot_revision_rejected_before_session(
     context.args["snapshot"] = PostgreSQLExecutionConnectionSnapshot(
         config=context.args["snapshot"].config,
         connection_revision=revision,
+        tls_binding=TLS_BINDING,
     )
 
     with pytest.raises(ValueError, match="positive connection revision"):
@@ -376,3 +378,14 @@ def test_staging_and_verification_are_each_invoked_once(monkeypatch):
     context.session.commit.assert_called_once_with()
     context.session.rollback.assert_not_called()
     context.session.close.assert_called_once_with()
+
+
+# Synthetic TLS evidence for offline authorization tests.
+import pytest
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
+
+TLS_DIGEST = "a" * 64
+TLS_BINDING = PostgreSQLTLSBinding(
+    ca_path="/synthetic/ca.pem",
+    ca_sha256=TLS_DIGEST,
+)

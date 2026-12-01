@@ -31,6 +31,7 @@ def make_context():
         authorized_port=5432,
         authorized_database="synthetic_test",
         authorized_ip="192.0.2.10",
+        authorized_ca_sha256="a" * 64,
         authorized_at=datetime.now(timezone.utc),
     )
 

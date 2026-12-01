@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -5,6 +6,14 @@ import psycopg
 from psycopg import sql
 
 from app.connectors.database.base import DatabaseConnectionConfig
+from app.connectors.database.postgresql_connector import (
+    _OmittedTLSBinding,
+    _TLS_BINDING_OMITTED,
+)
+from app.connectors.database.postgresql_protected_connection import (
+    protected_postgresql_connection_options,
+)
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
 
 
 @dataclass(frozen=True)
@@ -26,8 +35,16 @@ def measure_postgresql_range(
     password: str | None = None,
     statement_timeout_ms: int = 30000,
     ssl_root_cert: str | None = None,
+    tls_binding: PostgreSQLTLSBinding | None | _OmittedTLSBinding = (
+        _TLS_BINDING_OMITTED
+    ),
 ) -> RangeMeasurement:
     """Measure one numeric range rule using a read-only aggregate query."""
+    protected = tls_binding is not _TLS_BINDING_OMITTED
+
+    if protected and type(statement_timeout_ms) is not int:
+        raise ValueError("Invalid statement timeout.")
+
     if min_value > max_value:
         raise ValueError("Minimum cannot exceed maximum.")
 
@@ -65,23 +82,40 @@ def measure_postgresql_range(
     try:
         from app.connectors.database.postgresql_connector import PostgreSQLConnector
 
-        connection_options = PostgreSQLConnector()._connection_options(
-            config,
-            password,
-            ssl_root_cert=ssl_root_cert,
+        options_context = (
+            protected_postgresql_connection_options(
+                config=config,
+                tls_binding=tls_binding,
+                ssl_root_cert=ssl_root_cert,
+            )
+            if protected
+            else nullcontext(PostgreSQLConnector()._connection_options(
+                config,
+                password,
+                ssl_root_cert=ssl_root_cert,
+            ))
         )
 
-        with psycopg.connect(**connection_options) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT set_config('statement_timeout', %s, true)",
-                    (str(statement_timeout_ms),),
+        with options_context as connection_options:
+            if protected:
+                connection_context = psycopg.connect(
+                    **connection_options,
+                    password=password,
                 )
-                cursor.execute(
-                    query,
-                    (min_value, max_value, min_value, max_value),
-                )
-                result = cursor.fetchone()
+            else:
+                connection_context = psycopg.connect(**connection_options)
+
+            with connection_context as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        (str(statement_timeout_ms),),
+                    )
+                    cursor.execute(
+                        query,
+                        (min_value, max_value, min_value, max_value),
+                    )
+                    result = cursor.fetchone()
 
         if result is None:
             raise RuntimeError("Range measurement returned no result.")

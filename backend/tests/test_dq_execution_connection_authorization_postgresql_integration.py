@@ -22,6 +22,15 @@ TABLE = "data_quality_execution_connection_authorizations"
 
 @pytest.fixture(scope="module")
 def engine():
+    yield from _disposable_engine("0026")
+
+
+@pytest.fixture(scope="module")
+def tls_engine():
+    yield from _disposable_engine("0030")
+
+
+def _disposable_engine(expected_revision):
     if os.getenv("PHASE5E_0026_DISPOSABLE_TEST") != "YES":
         pytest.skip(
             "Explicit migration 0026 disposable-test opt-in required."
@@ -65,9 +74,9 @@ def engine():
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
 
-            if revision != "0026":
+            if revision != expected_revision:
                 pytest.fail(
-                    "Disposable test database must be at revision 0026."
+                    "Disposable test database revision mismatch."
                 )
 
         yield db_engine
@@ -260,11 +269,38 @@ def test_postgresql_authorization_rejects_invalid_revision(
             transaction.rollback()
 
 
-def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
+def test_postgresql_authorization_linked_evidence(
+    tls_engine, monkeypatch, tmp_path
+):
     """Verify linked evidence, mismatched source, and duplicate rejection.
 
     All records are synthetic and remain inside a rolled-back transaction.
     """
+    import hashlib
+
+    from app.core.config import settings
+    from app.services.postgresql_tls_binding import (
+        PostgreSQLTLSBinding,
+    )
+
+    engine = tls_engine
+    ca = tmp_path / "synthetic-ca.pem"
+    ca_bytes = b"synthetic authorization integration trust evidence"
+    ca.write_bytes(ca_bytes)
+
+    fingerprint = hashlib.sha256(ca_bytes).hexdigest()
+
+    binding = PostgreSQLTLSBinding(
+        ca_path=str(ca),
+        ca_sha256=fingerprint,
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "postgresql_verification_ssl_root_cert",
+        str(ca),
+    )
+
     identifiers = {
         "client": "00000000-0000-4000-8000-000000001101",
         "project": "00000000-0000-4000-8000-000000001102",
@@ -449,10 +485,14 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
                 updated = connection.execute(
                     text(
                         "UPDATE postgresql_connection_identities "
-                        "SET is_verified = TRUE, verified_at = now() "
+                        "SET is_verified = TRUE, verified_at = now(), "
+                        "verified_ca_sha256 = :fingerprint "
                         "WHERE data_source_id = :source"
                     ),
-                    {"source": identifiers["source_a"]},
+                    {
+                        "source": identifiers["source_a"],
+                        "fingerprint": fingerprint,
+                    },
                 )
 
                 assert updated.rowcount == 1
@@ -480,6 +520,7 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
                         host_address="192.0.2.10",
                     ),
                     connection_revision=registered.connection_revision,
+                    tls_binding=binding,
                 )
 
                 # Mock external policy I/O, not database validation.
@@ -487,7 +528,7 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
                     checks = {
                         "require_postgresql_verification_configuration": Mock(),
                         "require_approved_postgresql_destination": Mock(),
-                        "require_postgresql_trusted_ca_file": Mock(),
+
                         "resolve_approved_postgresql_ip": Mock(
                             return_value="192.0.2.10"
                         ),
@@ -534,15 +575,34 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
                         )
                         assert evidence.authorized_ip == "192.0.2.10"
                         assert evidence.authorized_at is not None
+                        assert evidence.authorized_ca_sha256 == fingerprint
 
-                    for check in checks.values():
-                        check.assert_called_once()
+                    assert (
+                        checks[
+                            "require_postgresql_verification_configuration"
+                        ].call_count == 2
+                    )
+                    checks[
+                        "require_approved_postgresql_destination"
+                    ].assert_called_once()
+                    checks[
+                        "resolve_approved_postgresql_ip"
+                    ].assert_called_once()
 
                 # Flush made evidence visible inside this transaction.
                 assert connection.execute(
                     evidence_count,
                     {"execution": identifiers["execution"]},
                 ).scalar_one() == 1
+
+                assert connection.execute(
+                    text(
+                        "SELECT authorized_ca_sha256 "
+                        "FROM data_quality_execution_connection_authorizations "
+                        "WHERE execution_id = :execution"
+                    ),
+                    {"execution": identifiers["execution"]},
+                ).scalar_one() == fingerprint
 
                 # Discard the staged evidence and verification change.
                 service_savepoint.rollback()
@@ -554,7 +614,7 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
 
             verification_after_rollback = connection.execute(
                 text(
-                    "SELECT is_verified, verified_at "
+                    "SELECT is_verified, verified_at, verified_ca_sha256 "
                     "FROM postgresql_connection_identities "
                     "WHERE data_source_id = :source"
                 ),
@@ -563,6 +623,7 @@ def test_postgresql_authorization_linked_evidence(engine, monkeypatch):
 
             assert verification_after_rollback.is_verified is False
             assert verification_after_rollback.verified_at is None
+            assert verification_after_rollback.verified_ca_sha256 is None
             # SERVICE_STAGING_ROLLBACK_TEST_END
 
             # Correctly linked evidence must be accepted.

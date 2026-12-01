@@ -11,9 +11,16 @@ capacity release.
 """
 
 from datetime import datetime
+from ipaddress import ip_address
+import re
 from uuid import UUID
 
 from sqlalchemy import select
+
+from app.models.data_quality_execution_connection_authorization import (
+    DataQualityExecutionConnectionAuthorization,
+)
+from app.services.postgresql_tls_binding import PostgreSQLTLSBinding
 
 from app.models.data_quality_execution_capacity_reservation import (
     DataQualityExecutionCapacityReservation,
@@ -31,6 +38,7 @@ from app.services.data_quality_execution_release_integrity import (
     validate_protected_workload,
 )
 from app.services.postgresql_execution_authorization import (
+    PostgreSQLExecutionConnectionSnapshot,
     revalidate_postgresql_execution_connection,
 )
 
@@ -65,7 +73,9 @@ def stage_protected_successful_execution(
     ):
         raise ValueError("Invalid protected execution identity.")
 
-    if connection_snapshot is None:
+    if not isinstance(
+        connection_snapshot, PostgreSQLExecutionConnectionSnapshot
+    ):
         raise ValueError("Connection authorization snapshot is required.")
 
     config = getattr(connection_snapshot, "config", None)
@@ -79,6 +89,23 @@ def stage_protected_successful_execution(
     host = getattr(config, "host", None)
     port = getattr(config, "port", None)
     database = getattr(config, "database", None)
+    approved_ip = getattr(config, "host_address", None)
+    tls_binding = connection_snapshot.tls_binding
+
+    if (
+        not isinstance(tls_binding, PostgreSQLTLSBinding)
+        or type(tls_binding.ca_sha256) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", tls_binding.ca_sha256) is None
+        or type(approved_ip) is not str
+        or not approved_ip
+        or "%" in approved_ip
+    ):
+        raise ValueError("Invalid protected TLS authorization snapshot.")
+
+    try:
+        ip_address(approved_ip)
+    except ValueError:
+        raise ValueError("Invalid protected authorization IP.") from None
 
     if (
         not isinstance(host, str)
@@ -88,7 +115,7 @@ def stage_protected_successful_execution(
         or not isinstance(database, str)
         or not database
         or type(revision) is not int
-        or revision < 0
+        or revision <= 0
     ):
         raise ValueError("Invalid connection authorization snapshot.")
 
@@ -180,6 +207,43 @@ def stage_protected_successful_execution(
         raise ValueError(
             "Protected success capacity control identity mismatch."
         )
+    # Lock execution-specific evidence before the registered identity.
+    evidence = db.scalar(
+        select(DataQualityExecutionConnectionAuthorization)
+        .where(
+            DataQualityExecutionConnectionAuthorization.execution_id
+            == execution_id,
+            DataQualityExecutionConnectionAuthorization.project_id
+            == project_id,
+            DataQualityExecutionConnectionAuthorization.data_source_id
+            == expected_source_id,
+        )
+        .execution_options(populate_existing=True, autoflush=False)
+        .with_for_update()
+    )
+
+    if (
+        evidence is None
+        or evidence.execution_id != execution_id
+        or evidence.project_id != project_id
+        or evidence.data_source_id != expected_source_id
+        or type(evidence.connection_revision) is not int
+        or evidence.connection_revision != revision
+        or evidence.authorized_host != host
+        or type(evidence.authorized_port) is not int
+        or evidence.authorized_port != port
+        or evidence.authorized_database != database
+        or evidence.authorized_ip != approved_ip
+        or getattr(evidence, "authorized_ca_sha256", None)
+        != tls_binding.ca_sha256
+        or not isinstance(evidence.authorized_at, datetime)
+        or evidence.authorized_at.tzinfo is None
+        or evidence.authorized_at.utcoffset() is None
+    ):
+        raise ValueError(
+            "Persisted protected execution authorization does not match."
+        )
+
     # The registered connection is revalidated under its own row lock
     # before any successful-outcome mutation.
     revalidate_postgresql_execution_connection(
@@ -189,6 +253,7 @@ def stage_protected_successful_execution(
         expected_port=port,
         expected_database=database,
         expected_revision=revision,
+        expected_tls_binding=connection_snapshot.tls_binding,
     )
 
     return stage_successful_execution_outcome(

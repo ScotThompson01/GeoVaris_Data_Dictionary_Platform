@@ -7,6 +7,10 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from pathlib import Path
+import hashlib
+from app.core.config import settings as tls_settings
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError, capture_postgresql_tls_binding
 
 from app.connectors.database.base import DatabaseConnectionConfig
 from app.models.postgresql_connection_identity import (
@@ -22,7 +26,7 @@ from app.services.postgresql_profiling_execution_policy import (
 
 
 @pytest.fixture
-def context(monkeypatch):
+def context(monkeypatch, compatibility_tls):
     source_id = uuid4()
 
     identity = SimpleNamespace(
@@ -32,12 +36,14 @@ def context(monkeypatch):
         database_name="synthetic_data",
         connection_revision=3,
         is_verified=True,
+        verified_ca_sha256=compatibility_tls.ca_sha256,
         verified_at=datetime.now(timezone.utc),
     )
 
     snapshot = authorization.PostgreSQLProfilingConnectionSnapshot(
         data_source_id=source_id,
         connection_revision=3,
+        tls_binding=compatibility_tls,
         config=DatabaseConnectionConfig(
             host="database.internal",
             port=5432,
@@ -82,7 +88,7 @@ def context(monkeypatch):
     monkeypatch.setattr(
         authorization.settings,
         "postgresql_verification_ssl_root_cert",
-        "/synthetic/ca.pem",
+        compatibility_tls.ca_path,
     )
 
     monkeypatch.setattr(
@@ -94,7 +100,7 @@ def context(monkeypatch):
     checks = SimpleNamespace(
         configuration=Mock(),
         destination=Mock(),
-        certificate=Mock(),
+        certificate=Mock(wraps=authorization.revalidate_postgresql_tls_snapshot),
         resolution=Mock(return_value="10.20.30.40"),
     )
 
@@ -111,8 +117,8 @@ def context(monkeypatch):
     )
 
     monkeypatch.setattr(
-        policy,
-        "require_postgresql_trusted_ca_file",
+        authorization,
+        "revalidate_postgresql_tls_snapshot",
         checks.certificate,
     )
 
@@ -381,12 +387,12 @@ def test_current_destination_policy_failure_rejected(context):
 
 def test_current_certificate_failure_rejected(context):
     context.checks.certificate.side_effect = (
-        policy.PostgreSQLVerificationPolicyError(
+        PostgreSQLTLSBindingError(
             "Trusted CA unavailable."
         )
     )
 
-    with pytest.raises(policy.PostgreSQLVerificationPolicyError):
+    with pytest.raises(PostgreSQLTLSBindingError):
         invoke(context)
 
     context.checks.resolution.assert_not_called()
@@ -459,7 +465,9 @@ def test_success_reapplies_current_destination_policy(context):
     )
 
     context.checks.certificate.assert_called_once_with(
-        "/synthetic/ca.pem"
+        settings=authorization.settings,
+        verified_ca_sha256=context.identity.verified_ca_sha256,
+        expected_tls_binding=context.snapshot.tls_binding,
     )
 
     context.checks.resolution.assert_called_once_with(
@@ -650,6 +658,7 @@ def test_revalidation_policy_operations_run_in_required_order(
 
     def certificate(*args, **kwargs):
         operations.append("certificate")
+        return context.checks.certificate._mock_wraps(*args, **kwargs)
 
     def resolution(*args, **kwargs):
         operations.append("resolution")
@@ -708,6 +717,7 @@ def test_locked_metadata_lookup_precedes_policy_operations(
 
     def certificate(*args, **kwargs):
         operations.append("certificate")
+        return context.checks.certificate._mock_wraps(*args, **kwargs)
 
     def resolution(*args, **kwargs):
         operations.append("resolution")
@@ -730,3 +740,10 @@ def test_locked_metadata_lookup_precedes_policy_operations(
     ]
 
     assert_no_transaction_writes(context)
+
+@pytest.fixture
+def compatibility_tls(tmp_path, monkeypatch):
+    ca = tmp_path / "compatibility-ca.pem"
+    ca.write_bytes(b"synthetic compatibility CA")
+    monkeypatch.setattr(tls_settings, "postgresql_verification_ssl_root_cert", str(ca))
+    return capture_postgresql_tls_binding(settings=tls_settings)

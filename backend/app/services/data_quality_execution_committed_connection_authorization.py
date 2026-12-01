@@ -7,6 +7,7 @@ Visibility through a new database session is not proof of transaction
 history, continued validity, or permission to execute a measurement.
 """
 
+import re
 from datetime import datetime
 from ipaddress import ip_address
 from uuid import UUID
@@ -112,6 +113,16 @@ def verify_committed_connection_authorization(
         ):
             raise CommittedConnectionAuthorizationUnavailableError(
                 "Persisted authorization timestamp is invalid."
+            )
+
+        fingerprint = getattr(evidence, "authorized_ca_sha256", None)
+
+        if (
+            type(fingerprint) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+        ):
+            raise CommittedConnectionAuthorizationUnavailableError(
+                "Persisted TLS authorization evidence is unavailable or invalid."
             )
 
         # Only return an immutable identifier. Never return an ORM object

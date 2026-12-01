@@ -89,6 +89,11 @@ class DataQualityExecutionConnectionAuthorization(Base):
         nullable=False,
     )
 
+    authorized_ca_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
     authorized_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

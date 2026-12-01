@@ -11,6 +11,10 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from pathlib import Path
+import hashlib
+from app.core.config import settings as tls_settings
+from app.services.postgresql_tls_binding import PostgreSQLTLSBindingError, capture_postgresql_tls_binding
 from sqlalchemy import select
 from sqlalchemy.exc import MultipleResultsFound
 
@@ -27,7 +31,7 @@ from app.services.postgresql_profiling_account_management_authorization import (
 
 
 @pytest.fixture
-def context(monkeypatch):
+def context(monkeypatch, compatibility_tls):
     from app.services import (
         postgresql_profiling_account_management as service,
     )
@@ -48,6 +52,7 @@ def context(monkeypatch):
         data_source_id=source_id,
         connection_revision=3,
         is_verified=True,
+        verified_ca_sha256=compatibility_tls.ca_sha256,
         verified_at=datetime.now(timezone.utc),
         host="synthetic.invalid",
         port=5432,
@@ -509,3 +514,10 @@ def test_creation_does_not_enable_profiling(context):
 
     assert settings.postgresql_profiling_execution_enabled is False
     assert settings.dq_execution_admission_enabled is False
+
+@pytest.fixture
+def compatibility_tls(tmp_path, monkeypatch):
+    ca = tmp_path / "compatibility-ca.pem"
+    ca.write_bytes(b"synthetic compatibility CA")
+    monkeypatch.setattr(tls_settings, "postgresql_verification_ssl_root_cert", str(ca))
+    return capture_postgresql_tls_binding(settings=tls_settings)
