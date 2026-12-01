@@ -1,4 +1,5 @@
 import psycopg
+from pydantic import SecretStr
 
 from app.connectors.base import (
     DiscoveredField,
@@ -8,6 +9,15 @@ from app.connectors.database.base import (
     BaseDatabaseConnector,
     DatabaseConnectionConfig,
 )
+
+
+class _OmittedProtectedPassword:
+    """Internal marker for an omitted protected password argument."""
+
+    __slots__ = ()
+
+
+_PROTECTED_PASSWORD_OMITTED = _OmittedProtectedPassword()
 
 
 class PostgreSQLConnector(BaseDatabaseConnector):
@@ -403,11 +413,20 @@ class PostgreSQLConnector(BaseDatabaseConnector):
         password: str | None = None,
         statement_timeout_ms: int = 30000,
         ssl_root_cert: str | None = None,
+        protected_password: SecretStr | None | _OmittedProtectedPassword = (
+            _PROTECTED_PASSWORD_OMITTED
+        ),
     ):
         """Profile a field using read-only source-side aggregates."""
         from app.connectors.database.postgresql_profiling import (
             profile_postgresql_field,
         )
+
+        # Only omission selects the legacy invocation. Explicit None
+        # must reach the protected-path validator and be rejected.
+        credential_options = {}
+        if protected_password is not _PROTECTED_PASSWORD_OMITTED:
+            credential_options["protected_password"] = protected_password
 
         return profile_postgresql_field(
             config=config,
@@ -418,4 +437,5 @@ class PostgreSQLConnector(BaseDatabaseConnector):
             password=password,
             statement_timeout_ms=statement_timeout_ms,
             ssl_root_cert=ssl_root_cert,
+            **credential_options,
         )
