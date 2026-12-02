@@ -23,6 +23,7 @@ def request():
         data_field_id=uuid4(),
         username="approved_reader",
         password=SecretStr("synthetic-test-password"),
+        session_token=SecretStr("synthetic-session-token"),
     )
 
 
@@ -136,6 +137,33 @@ def test_two_independent_transaction_stages(monkeypatch, enabled):
 
     args = request()
 
+    monkeypatch.setattr(
+        service,
+        "lock_existing_execution_capacity_controls",
+        Mock(),
+    )
+
+    project_id = uuid4()
+
+    monkeypatch.setattr(
+        service,
+        "_require_session_authority",
+        Mock(return_value=project_id),
+    )
+
+    monkeypatch.setattr(
+        service,
+        "_locked",
+        Mock(return_value=SimpleNamespace(
+            project_id=project_id,
+            connection_mode="database",
+        )),
+    )
+
+    monkeypatch.setattr(
+        service, "_run_measurement_transaction", transaction
+    )
+
     assert service.execute_basic_postgresql_profiling(
         **args
     ) == result_id
@@ -159,6 +187,10 @@ def test_uncertain_execution_does_not_retry(monkeypatch, enabled):
 
     monkeypatch.setattr(
         service, "run_coordinator_transaction", transaction
+    )
+
+    monkeypatch.setattr(
+        service, "_run_measurement_transaction", transaction
     )
 
     with pytest.raises(
@@ -266,7 +298,7 @@ def execution_context(monkeypatch, enabled):
 
     source = SimpleNamespace(
         project_id=project_id,
-        connection_mode="read_only",
+        connection_mode="database",
     )
     scan = SimpleNamespace()
     field = SimpleNamespace(
@@ -310,6 +342,18 @@ def execution_context(monkeypatch, enabled):
     monkeypatch.setattr(
         service, "_locked",
         lambda db, model, identity: rows[model],
+    )
+
+    monkeypatch.setattr(
+        service,
+        "lock_existing_execution_capacity_controls",
+        Mock(),
+    )
+
+    monkeypatch.setattr(
+        service,
+        "_require_session_authority",
+        Mock(return_value=project_id),
     )
 
     snapshot = SimpleNamespace(

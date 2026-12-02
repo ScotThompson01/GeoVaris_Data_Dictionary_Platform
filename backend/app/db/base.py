@@ -2,6 +2,9 @@ from app.models.data_quality_rule_execution import DataQualityRuleExecution
 from app.models.data_quality_execution_capacity_control import DataQualityExecutionCapacityControl
 from app.models.data_quality_workload_ownership import DataQualityWorkloadOwnership
 from app.models.postgresql_profiling_workload import PostgreSQLProfilingWorkload
+from app.models.postgresql_profiling_session_evidence import (
+    PostgreSQLProfilingSessionEvidence,
+)
 from app.models.data_quality_execution_connection_authorization import DataQualityExecutionConnectionAuthorization
 from app.models.data_quality_execution_capacity_reservation import DataQualityExecutionCapacityReservation
 from app.models.data_quality_workload_resolution_grant import DataQualityWorkloadResolutionGrant
@@ -53,6 +56,7 @@ __all__ = [
     "DataQualityExecutionCapacityControl",
     "DataQualityWorkloadOwnership",
     "PostgreSQLProfilingWorkload",
+    "PostgreSQLProfilingSessionEvidence",
     "DataQualityExecutionConnectionAuthorization",
     "DataQualityExecutionCapacityReservation",
     "DataQualityWorkloadResolutionGrant",

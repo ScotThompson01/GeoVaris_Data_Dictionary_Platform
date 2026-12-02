@@ -8,6 +8,8 @@ These tests do not establish full TLS runtime acceptance.
 """
 
 import os
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -24,6 +26,7 @@ import app.db.base
 from app.models.client import Client
 from app.models.project import Project
 from app.models.user import User
+from app.models.auth_session import AuthSession
 from app.models.project_access import ProjectAccess
 from app.models.data_source import DataSource
 from app.models.source_object import SourceObject
@@ -83,7 +86,7 @@ def engine():
 
             assert connection.scalar(
                 text("SELECT version_num FROM alembic_version")
-            ) == "0031"
+            ) == "0032"
 
             assert connection.get_isolation_level() == (
                 "READ COMMITTED"
@@ -129,6 +132,15 @@ def seed(engine):
         ))
         db.flush()
 
+        db.add(AuthSession(
+            id=uuid4(),
+            user_id=ids.actor,
+            token_hash=sha256(
+                ids.actor.hex.encode("utf-8")
+            ).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ))
+
         db.add(ProjectAccess(
             id=uuid4(),
             user_id=ids.actor,
@@ -142,7 +154,7 @@ def seed(engine):
             project_id=ids.project,
             name="1561 synthetic source",
             source_type="postgresql",
-            connection_mode="read_only",
+            connection_mode="database",
             is_active=True,
         ))
         db.flush()
@@ -299,6 +311,7 @@ def test_success_commits_result_and_release(
         **args(seed, 0),
         username="approved_reader",
         password=SecretStr("synthetic-only"),
+        session_token=SecretStr(seed.actor.hex),
     )
 
     with Session(engine) as observer:
@@ -339,6 +352,7 @@ def test_duplicate_completed_workload_is_rejected(
             **args(seed, 0),
             username="approved_reader",
             password=SecretStr("synthetic-only"),
+        session_token=SecretStr(seed.actor.hex),
         )
 
 
@@ -463,6 +477,7 @@ def test_measurement_failure_retains_capacity(
             **args(seed, 3),
             username="approved_reader",
             password=SecretStr("synthetic-only"),
+        session_token=SecretStr(seed.actor.hex),
         )
 
     with Session(engine) as observer:
@@ -505,6 +520,7 @@ def test_uncertain_workload_blocks_new_admission(
             **args(seed, 4),
             username="approved_reader",
             password=SecretStr("synthetic-only"),
+        session_token=SecretStr(seed.actor.hex),
         )
 
     with Session(engine) as observer:

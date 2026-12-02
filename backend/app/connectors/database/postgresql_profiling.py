@@ -1,6 +1,7 @@
 """Read-only aggregate profiling for PostgreSQL fields."""
 
 from contextlib import nullcontext
+from collections.abc import Callable
 from ipaddress import ip_address
 
 import psycopg
@@ -51,6 +52,7 @@ def profile_postgresql_field(
     protected_password: SecretStr | None | _OmittedProtectedPassword = (
         _PROTECTED_PASSWORD_OMITTED
     ),
+    before_measurement: Callable | None = None,
 ) -> DatabaseFieldProfile:
     """Calculate observed field statistics using source-side aggregates.
 
@@ -64,6 +66,12 @@ def profile_postgresql_field(
     """
 
     protected = protected_password is not _PROTECTED_PASSWORD_OMITTED
+
+    if before_measurement is not None:
+        if not protected or not callable(before_measurement):
+            raise ValueError(
+                "Session capture requires protected profiling."
+            )
 
     if not protected and tls_binding is not _TLS_BINDING_OMITTED:
         raise PostgreSQLTLSBindingError(
@@ -204,6 +212,9 @@ def profile_postgresql_field(
                         "SELECT set_config('statement_timeout', %s, true)",
                         (str(statement_timeout_ms),),
                     )
+
+                    if before_measurement is not None:
+                        before_measurement(connection)
 
                     cursor.execute(query)
                     result = cursor.fetchone()

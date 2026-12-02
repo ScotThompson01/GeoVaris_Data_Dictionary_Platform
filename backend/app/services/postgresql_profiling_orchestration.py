@@ -12,6 +12,7 @@ release is performed here.
 """
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from uuid import UUID
 
 from pydantic import SecretStr
@@ -20,7 +21,16 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.services.postgresql_profiling_session_capture import (
+    capture_and_commit_session_evidence,
+)
+from app.models.auth_session import AuthSession
+from app.models.user import User
+from app.models.project_access import ProjectAccess
 from app.models.data_field import DataField
+from app.services.data_quality_execution_capacity_locks import (
+    lock_existing_execution_capacity_controls,
+)
 from app.models.data_source import DataSource
 from app.models.postgresql_profiling_workload import (
     PostgreSQLProfilingWorkload,
@@ -87,8 +97,142 @@ def _locked(db: Session, model, identity: UUID):
             populate_existing=True,
             autoflush=False,
         )
+        .with_for_update(
+            key_share=(model is PostgreSQLProfilingWorkload)
+        )
+    )
+
+
+def _require_session_authority(
+    *,
+    db: Session,
+    user_id: UUID,
+    data_source_id: UUID,
+    session_token: SecretStr,
+) -> UUID:
+    """Lock current actor, session and project authorization.
+
+    The token is used only to derive its existing session hash.
+    The caller must retain locks until transaction completion.
+    """
+    if type(session_token) is not SecretStr or len(session_token) == 0:
+        raise PostgreSQLProfilingOrchestrationError(
+            "Authenticated profiling session required."
+        )
+
+    actor = _locked(db, User, user_id)
+
+    if (
+        actor is None
+        or actor.id != user_id
+        or actor.is_active is not True
+    ):
+        raise PostgreSQLProfilingOrchestrationError(
+            "Profiling actor is unavailable."
+        )
+
+    token_hash = sha256(
+        session_token.get_secret_value().encode("utf-8")
+    ).hexdigest()
+
+    session = db.scalar(
+        select(AuthSession)
+        .where(
+            AuthSession.user_id == user_id,
+            AuthSession.token_hash == token_hash,
+        )
+        .execution_options(
+            populate_existing=True,
+            autoflush=False,
+        )
         .with_for_update()
     )
+
+    if (
+        session is None
+        or session.user_id != user_id
+        or session.token_hash != token_hash
+        or session.revoked_at is not None
+        or not isinstance(session.expires_at, datetime)
+        or session.expires_at.tzinfo is None
+        or session.expires_at.utcoffset() is None
+        or session.expires_at <= datetime.now(timezone.utc)
+    ):
+        raise PostgreSQLProfilingOrchestrationError(
+            "Profiling session is unavailable."
+        )
+
+    project_id = db.scalar(
+        select(DataSource.project_id).where(
+            DataSource.id == data_source_id
+        )
+    )
+
+    if not isinstance(project_id, UUID):
+        raise PostgreSQLProfilingOrchestrationError(
+            "Profiling project is unavailable."
+        )
+
+    grant = db.scalar(
+        select(ProjectAccess)
+        .where(
+            ProjectAccess.user_id == user_id,
+            ProjectAccess.project_id == project_id,
+        )
+        .execution_options(
+            populate_existing=True,
+            autoflush=False,
+        )
+        .with_for_update()
+    )
+
+    if (
+        grant is None
+        or grant.user_id != user_id
+        or grant.project_id != project_id
+    ):
+        raise PostgreSQLProfilingOrchestrationError(
+            "Profiling project access is unavailable."
+        )
+
+    return project_id
+
+
+def _run_measurement_transaction(*, session_factory, stage):
+    """Own the transaction explicitly permitted to measure source data.
+
+    Source work is permitted only inside the trusted orchestration
+    stage after durable admission and locked authorization checks.
+    Exceptions, including commit uncertainty, never release capacity.
+    """
+    db = session_factory()
+
+    try:
+        result_id = stage(db)
+
+        if not isinstance(result_id, UUID):
+            raise PostgreSQLProfilingOrchestrationError(
+                "Invalid profiling result identity."
+            )
+
+        db.commit()
+
+    except BaseException:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+        try:
+            db.close()
+        except Exception:
+            pass
+
+        raise
+
+    db.close()
+    return result_id
+
 
 
 def _require_reserved_workload(
@@ -153,12 +297,25 @@ def _stage_successful_execution(
     data_field_id: UUID,
     username: str,
     password: SecretStr,
+    session_token: SecretStr,
 ) -> UUID:
     require_postgresql_profiling_execution_enabled(settings)
     _require_transaction(db)
 
     with db.no_autoflush:
-        # Preserve admission metadata lock ordering.
+        # Capacity controls precede actor and source metadata locks.
+        lock_existing_execution_capacity_controls(
+            db,
+            data_source_id=data_source_id,
+        )
+
+        authorized_project = _require_session_authority(
+            db=db,
+            user_id=user_id,
+            data_source_id=data_source_id,
+            session_token=session_token,
+        )
+
         source = _locked(db, DataSource, data_source_id)
         scan = _locked(db, Scan, scan_id)
         field = _locked(db, DataField, data_field_id)
@@ -184,10 +341,11 @@ def _stage_successful_execution(
         if (
             source_object is None
             or source.project_id != workload.project_id
+            or source.project_id != authorized_project
             or source_object.id != workload.source_object_id
             or source_object.data_source_id != data_source_id
             or field.source_object_id != source_object.id
-            or source.connection_mode != "read_only"
+            or source.connection_mode != "database"
         ):
             raise PostgreSQLProfilingOrchestrationError(
                 "Profiling ownership metadata changed."
@@ -241,6 +399,37 @@ def _stage_successful_execution(
             data_field_id=data_field_id,
         )
 
+        # Recheck session expiry immediately before measurement.
+        if _require_session_authority(
+            db=db,
+            user_id=user_id,
+            data_source_id=data_source_id,
+            session_token=session_token,
+        ) != authorized_project:
+            raise PostgreSQLProfilingOrchestrationError(
+                "Profiling project authorization changed."
+            )
+
+        def before_measurement(connection):
+            capture_and_commit_session_evidence(
+                connection=connection,
+                workload_id=workload_id,
+                snapshot=snapshot,
+                session_factory=SessionLocal,
+            )
+
+            require_postgresql_profiling_execution_enabled(settings)
+
+            if _require_session_authority(
+                db=db,
+                user_id=user_id,
+                data_source_id=data_source_id,
+                session_token=session_token,
+            ) != authorized_project:
+                raise PostgreSQLProfilingOrchestrationError(
+                    "Profiling project authorization changed."
+                )
+
         profile = profile_postgresql_field(
             config=snapshot.config,
             schema_name=source_object.schema_name,
@@ -250,6 +439,7 @@ def _stage_successful_execution(
             statement_timeout_ms=30000,
             tls_binding=snapshot.tls_binding,
             protected_password=protected_password,
+            before_measurement=before_measurement,
         )
 
         # A normal connector return occurs after its connection
@@ -290,10 +480,12 @@ def execute_basic_postgresql_profiling(
     data_field_id: UUID,
     username: str,
     password: SecretStr,
+    session_token: SecretStr,
 ) -> UUID:
     """Execute one admitted field measurement.
 
-    The internal caller must establish authenticated actor identity.
+    The caller must supply the current authenticated session token.
+    Actor, session and project access are independently revalidated.
     No caller-provided workload, approval or connection snapshot
     is accepted. Independent application sessions own transactions.
 
@@ -319,8 +511,36 @@ def execute_basic_postgresql_profiling(
             "Protected profiling credentials are required."
         )
 
+    if type(session_token) is not SecretStr or len(session_token) == 0:
+        raise PostgreSQLProfilingOrchestrationError(
+            "Authenticated profiling session required."
+        )
+
     def admit(db):
         _require_transaction(db)
+
+        lock_existing_execution_capacity_controls(
+            db,
+            data_source_id=data_source_id,
+        )
+
+        project_id = _require_session_authority(
+            db=db,
+            user_id=user_id,
+            data_source_id=data_source_id,
+            session_token=session_token,
+        )
+
+        source = _locked(db, DataSource, data_source_id)
+
+        if (
+            source is None
+            or source.project_id != project_id
+            or source.connection_mode != "database"
+        ):
+            raise PostgreSQLProfilingOrchestrationError(
+                "Profiling source authorization changed."
+            )
 
         return stage_postgresql_profiling_workload(
             db=db,
@@ -355,10 +575,11 @@ def execute_basic_postgresql_profiling(
             data_field_id=data_field_id,
             username=username,
             password=password,
+            session_token=session_token,
         )
 
     try:
-        return run_coordinator_transaction(
+        return _run_measurement_transaction(
             session_factory=SessionLocal,
             stage=execute,
         )
