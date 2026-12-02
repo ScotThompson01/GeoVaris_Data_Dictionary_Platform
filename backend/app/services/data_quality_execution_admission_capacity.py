@@ -12,7 +12,11 @@ The caller owns commit/rollback. This service never creates workloads.
 
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, literal_column
+
+from app.models.postgresql_profiling_workload import (
+    PostgreSQLProfilingWorkload as ProfilingWorkload,
+)
 
 from app.models.data_quality_execution_capacity_control import (
     DataQualityExecutionCapacityControl as CapacityControl,
@@ -81,8 +85,20 @@ def require_locked_execution_capacity(
     ):
         raise ValueError("Source capacity control is unavailable or inconsistent.")
 
-    installation_count = db.execute(
+    # Both workload types consume the same installation capacity.
+    profiling_installation_count = (
         select(func.count())
+        .select_from(ProfilingWorkload)
+        .where(
+            ProfilingWorkload.ownership_state.in_(
+                (literal_column("'reserved'"), literal_column("'unresolved'"))
+            )
+        )
+        .scalar_subquery()
+    )
+
+    installation_count = db.execute(
+        select(func.count() + profiling_installation_count)
         .select_from(Reservation)
         .where(
             Reservation.capacity_control_id == installation.id,
@@ -91,8 +107,20 @@ def require_locked_execution_capacity(
         )
     ).scalar_one()
 
-    source_count = db.execute(
+    profiling_source_count = (
         select(func.count())
+        .select_from(ProfilingWorkload)
+        .where(
+            ProfilingWorkload.data_source_id == data_source_id,
+            ProfilingWorkload.ownership_state.in_(
+                (literal_column("'reserved'"), literal_column("'unresolved'"))
+            ),
+        )
+        .scalar_subquery()
+    )
+
+    source_count = db.execute(
+        select(func.count() + profiling_source_count)
         .select_from(Reservation)
         .where(
             Reservation.capacity_control_id == source.id,
