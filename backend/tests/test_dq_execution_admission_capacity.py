@@ -20,6 +20,12 @@ class FakeSession:
         self.statements = []
         self.count_statements = []
 
+    def connection(self):
+        return SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            get_isolation_level=lambda: "READ COMMITTED",
+        )
+
     def scalar(self, statement):
         self.statements.append(statement)
         return self.rows.pop(0)

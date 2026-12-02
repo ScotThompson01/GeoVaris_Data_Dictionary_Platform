@@ -260,6 +260,11 @@ def test_shared_capacity_queries_count_both_workload_types():
     source_id = uuid4()
     db = MagicMock()
 
+    db.connection.return_value.dialect.name = "postgresql"
+    db.connection.return_value.get_isolation_level.return_value = (
+        "READ COMMITTED"
+    )
+
     db.scalar.side_effect = [
         SimpleNamespace(
             id=uuid4(),

@@ -50,6 +50,16 @@ def require_locked_execution_capacity(
     if type(installation_limit) is not int or installation_limit < 1:
         raise ValueError("Invalid installation capacity limit.")
 
+    connection = db.connection()
+
+    if (
+        connection.dialect.name != "postgresql"
+        or connection.get_isolation_level() != "READ COMMITTED"
+    ):
+        raise ValueError(
+            "Execution capacity requires PostgreSQL READ COMMITTED."
+        )
+
     installation = db.scalar(
         select(CapacityControl)
         .where(CapacityControl.scope_type == "installation")
