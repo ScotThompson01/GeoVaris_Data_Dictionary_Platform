@@ -56,7 +56,7 @@ export default function FieldQualityDashboard({ field }: Props) {
 
   return (
     <section className="card">
-      <h2>Data Quality Dashboard</h2>
+      <h2>Observed Profiling Measurements</h2>
 
       <p>
         Field-level quality measurements and observed data characteristics.
@@ -66,10 +66,6 @@ export default function FieldQualityDashboard({ field }: Props) {
       {message && <p role="alert">{message}</p>}
 
       <div className="field-quality-grid">
-        <article className="field-quality-metric">
-          <h3>Overall Data Quality</h3>
-          <strong>Not measured</strong>
-        </article>
 
         <article className="field-quality-metric">
           <h3>Observed Completeness</h3>
@@ -109,18 +105,7 @@ export default function FieldQualityDashboard({ field }: Props) {
           )}
         </article>
 
-        {[
-          "Validity",
-          "Uniqueness",
-          "Consistency",
-          "Accuracy",
-          "Timeliness",
-        ].map((dimension) => (
-          <article className="field-quality-metric" key={dimension}>
-            <h3>{dimension}</h3>
-            <strong>Not measured</strong>
-          </article>
-        ))}
+
       </div>
 
       {!loading && completeness && (

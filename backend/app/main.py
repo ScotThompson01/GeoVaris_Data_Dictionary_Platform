@@ -182,3 +182,13 @@ async def safe_user_management_validation_error(
         )
 
     return await request_validation_exception_handler(request, exc)
+
+
+# Phase 6D: authenticated, read-only Data Quality scores.
+from app.api.routes import data_quality_scoring
+
+app.include_router(
+    data_quality_scoring.router,
+    prefix="/api/v1/projects",
+    tags=["data-quality-scoring"],
+)

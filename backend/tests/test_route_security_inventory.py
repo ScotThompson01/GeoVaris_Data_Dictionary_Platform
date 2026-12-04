@@ -26,6 +26,7 @@ PROTECTED_PATHS = {
     "/api/v1/projects",
     "/api/v1/projects/{project_id}",
     "/api/v1/projects/{project_id}/settings",
+    "/api/v1/projects/{project_id}/quality-scores",
     "/api/v1/data-sources",
     "/api/v1/data-sources/{data_source_id}",
     "/api/v1/data-sources/{data_source_id}/postgresql-connection",

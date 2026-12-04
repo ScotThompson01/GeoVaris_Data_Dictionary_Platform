@@ -8,6 +8,7 @@ import FieldGovernancePanel from "../../../../../../components/FieldGovernancePa
 import FieldTechnicalMetadataPanel from "../../../../../../components/FieldTechnicalMetadataPanel";
 import FieldProfilingPanel from "../../../../../../components/FieldProfilingPanel";
 import FieldQualityDashboard from "../../../../../../components/FieldQualityDashboard";
+import FieldRuleScores from "../../../../../../components/FieldRuleScores";
 
 import {
   getDictionaryFields,
@@ -126,6 +127,12 @@ export default function FieldGovernancePage() {
 
       {!loading && selection && (
         <div className="field-governance-workspace">
+          <FieldRuleScores
+            key={`${projectId}:${fieldId}`}
+            projectId={projectId}
+            fieldId={fieldId}
+          />
+
           <FieldQualityDashboard
             key={selection.field.field_id}
             field={selection.field}
