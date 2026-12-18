@@ -11,6 +11,8 @@ def persist_discovered_object(
     db: Session,
     data_source: DataSource,
     discovered: DiscoveredObject,
+    *,
+    preserve_omitted_metadata: bool = False,
 ) -> SourceObject:
     """
     Create or update one discovered source object and its fields.
@@ -47,7 +49,8 @@ def persist_discovered_object(
         source_object.catalog_name = discovered.catalog_name
         source_object.schema_name = discovered.schema_name
         source_object.native_name = discovered.native_name
-        source_object.row_count = discovered.row_count
+        if not preserve_omitted_metadata or discovered.row_count is not None:
+            source_object.row_count = discovered.row_count
 
     existing_fields = {
         field.field_name: field
@@ -108,13 +111,11 @@ def persist_discovered_object(
             discovered_field.is_unique
         )
 
-        data_field.default_value = (
-            discovered_field.default_value
-        )
+        if not preserve_omitted_metadata or discovered_field.default_value is not None:
+            data_field.default_value = discovered_field.default_value
 
-        data_field.source_comment = (
-            discovered_field.source_comment
-        )
+        if not preserve_omitted_metadata or discovered_field.source_comment is not None:
+            data_field.source_comment = discovered_field.source_comment
 
     db.flush()
 

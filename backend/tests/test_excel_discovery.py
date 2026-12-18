@@ -181,6 +181,7 @@ def test_discover_excel_persists_profiles_and_completes_scan(
         scan_id=scan.id,
         source_object_id=customer_object.id,
         file_path=file_path,
+        commit=False,
     )
 
     mock_profile.assert_any_call(
@@ -188,6 +189,7 @@ def test_discover_excel_persists_profiles_and_completes_scan(
         scan_id=scan.id,
         source_object_id=order_object.id,
         file_path=file_path,
+        commit=False,
     )
 
     assert result.status == "completed"
@@ -402,6 +404,7 @@ def test_discover_excel_marks_scan_failed_on_profiling_error(
         scan_id=scan.id,
         source_object_id=customer_object.id,
         file_path=file_path,
+        commit=False,
     )
 
     assert scan.status == "failed"

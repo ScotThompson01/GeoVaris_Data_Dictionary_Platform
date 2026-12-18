@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.connectors.excel_connector import ExcelConnector
 from app.models.data_source import DataSource
 from app.models.scan import Scan
+from app.services.schema_discovery_integration import stage_discovery_history
 from app.services.discovery_persistence import (
     persist_discovered_object,
 )
@@ -19,6 +20,8 @@ def discover_excel(
     db: Session,
     data_source_id: uuid.UUID,
     file_path: Path,
+    *,
+    verified_scope_id: str | None = None,
 ) -> Scan:
     """
     Discover and profile technical metadata from an Excel workbook.
@@ -101,6 +104,7 @@ def discover_excel(
                 scan_id=scan.id,
                 source_object_id=source_object.id,
                 file_path=file_path,
+                commit=False,
             )
 
         # -----------------------------------------------------
@@ -122,6 +126,13 @@ def discover_excel(
             timezone.utc
         )
         scan.error_message = None
+
+        stage_discovery_history(
+            db,
+            scan,
+            discovered_objects,
+            verified_scope_id=verified_scope_id,
+        )
 
         db.commit()
         db.refresh(scan)

@@ -246,8 +246,8 @@ class PostgreSQLConnector(BaseDatabaseConnector):
                     WHEN t.typname = 'numeric'
                      AND a.atttypmod >= 0
                     THEN (
-                        a.atttypmod - 4
-                    ) & 65535
+                        ((a.atttypmod - 4) & 2047) # 1024
+                    ) - 1024
                     ELSE NULL
                 END AS numeric_scale,
 
@@ -268,7 +268,16 @@ class PostgreSQLConnector(BaseDatabaseConnector):
                     FROM pg_catalog.pg_index AS i
                     WHERE i.indrelid = a.attrelid
                       AND i.indisprimary
-                      AND a.attnum = ANY(i.indkey)
+                      AND i.indisvalid
+                      AND i.indisready
+                      AND i.indislive
+                      AND EXISTS (
+                          SELECT 1
+                          FROM pg_catalog.unnest(i.indkey)
+                               WITH ORDINALITY AS k(attnum, position)
+                          WHERE k.position <= i.indnkeyatts
+                            AND k.attnum = a.attnum
+                      )
                 ) AS is_primary_key,
 
                 EXISTS (
@@ -276,7 +285,13 @@ class PostgreSQLConnector(BaseDatabaseConnector):
                     FROM pg_catalog.pg_index AS i
                     WHERE i.indrelid = a.attrelid
                       AND i.indisunique
-                      AND a.attnum = ANY(i.indkey)
+                      AND i.indisvalid
+                      AND i.indisready
+                      AND i.indislive
+                      AND i.indpred IS NULL
+                      AND i.indexprs IS NULL
+                      AND i.indnkeyatts = 1
+                      AND i.indkey[0] = a.attnum
                 ) AS is_unique
 
             FROM pg_catalog.pg_attribute AS a

@@ -9,6 +9,7 @@ from app.connectors.database.postgresql_connector import (
 )
 from app.models.data_source import DataSource
 from app.models.scan import Scan
+from app.services.schema_discovery_integration import stage_discovery_history
 from app.services.discovery_persistence import (
     persist_discovered_object,
 )
@@ -19,6 +20,8 @@ def discover_postgresql(
     data_source_id: uuid.UUID,
     connection_config: DatabaseConnectionConfig,
     password: str | None = None,
+    *,
+    verified_scope_id: str | None = None,
 ) -> Scan:
     """
     Discover PostgreSQL technical metadata and persist it in GeoVaris.
@@ -121,6 +124,13 @@ def discover_postgresql(
             timezone.utc
         )
         scan.error_message = None
+
+        stage_discovery_history(
+            db,
+            scan,
+            discovered_objects,
+            verified_scope_id=verified_scope_id,
+        )
 
         db.commit()
         db.refresh(scan)

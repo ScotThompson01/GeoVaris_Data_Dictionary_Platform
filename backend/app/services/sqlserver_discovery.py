@@ -7,6 +7,7 @@ from app.connectors.database.base import DatabaseConnectionConfig
 from app.connectors.database.sqlserver_connector import SQLServerConnector
 from app.models.data_source import DataSource
 from app.models.scan import Scan
+from app.services.schema_discovery_integration import stage_discovery_history
 from app.services.discovery_persistence import persist_discovered_object
 
 
@@ -15,6 +16,8 @@ def discover_sqlserver(
     data_source_id: UUID,
     connection_config: DatabaseConnectionConfig,
     password: str,
+    *,
+    verified_scope_id: str | None = None,
 ) -> Scan:
     data_source = db.get(DataSource, data_source_id)
 
@@ -65,6 +68,13 @@ def discover_sqlserver(
         scan.status = "completed"
         scan.completed_at = datetime.now(timezone.utc)
         scan.error_message = None
+
+        stage_discovery_history(
+            db,
+            scan,
+            discovered_objects,
+            verified_scope_id=verified_scope_id,
+        )
 
         db.commit()
         db.refresh(scan)

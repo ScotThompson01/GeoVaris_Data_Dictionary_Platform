@@ -66,3 +66,18 @@ __all__ = [
 from app.models.data_quality_rule import DataQualityRule
 from app.models.data_quality_rule_version import DataQualityRuleVersion
 from app.models.data_quality_rule_audit_event import DataQualityRuleAuditEvent
+
+
+from app.models.schema_snapshot import SchemaSnapshotRecord
+
+__all__.append("SchemaSnapshotRecord")
+
+
+from app.models.file_source_registration import FileSourceRegistration
+
+__all__.append("FileSourceRegistration")
+
+
+from app.models.sqlserver_connection_identity import SQLServerConnectionIdentity
+
+__all__.append("SQLServerConnectionIdentity")

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.connectors.csv_connector import CSVConnector
 from app.models.data_source import DataSource
 from app.models.scan import Scan
+from app.services.schema_discovery_integration import stage_discovery_history
 from app.services.csv_profiling import profile_csv
 from app.services.discovery_persistence import (
     persist_discovered_object,
@@ -17,6 +18,8 @@ def discover_csv(
     db: Session,
     data_source_id: uuid.UUID,
     file_path: Path,
+    *,
+    verified_scope_id: str | None = None,
 ) -> Scan:
     """
     Discover technical metadata from a CSV file and run basic profiling.
@@ -99,6 +102,7 @@ def discover_csv(
             scan_id=scan.id,
             source_object_id=source_object.id,
             file_path=file_path,
+            commit=False,
         )
 
         # -----------------------------------------------------
@@ -120,6 +124,13 @@ def discover_csv(
             timezone.utc
         )
         scan.error_message = None
+
+        stage_discovery_history(
+            db,
+            scan,
+            (discovered,),
+            verified_scope_id=verified_scope_id,
+        )
 
         db.commit()
         db.refresh(scan)

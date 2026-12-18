@@ -16,6 +16,8 @@ def profile_csv(
     scan_id: uuid.UUID,
     source_object_id: uuid.UUID,
     file_path: Path,
+    *,
+    commit: bool = True,
 ) -> list[ProfilingResult]:
     scan = db.get(Scan, scan_id)
 
@@ -94,7 +96,10 @@ def profile_csv(
         db.add(result)
         persisted.append(result)
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     for result in persisted:
         db.refresh(result)
