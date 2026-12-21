@@ -11,6 +11,11 @@ activation are supported here.
 """
 
 from dataclasses import dataclass, field
+
+from app.services.technical_metadata_approval import (
+    ApprovedTechnicalField,
+    _validate as _validate_technical_field,
+)
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -90,6 +95,10 @@ class DatabaseDiscoveryApproval:
     identity: ApprovedDatabaseIdentity = field(repr=False)
     inventory: ApprovedMetadataInventory = field(repr=False)
     manifest_sha256: str = field(repr=False)
+    format_version: int = 1
+    technical_fields: tuple[
+        tuple[str, str, ApprovedTechnicalField], ...
+    ] = field(default=(), repr=False)
 
 
 def _read_manifest(path, expected_hash):
@@ -202,9 +211,14 @@ def _load_approval(
             },
         )
 
+        version = document["format_version"]
+
         _require(
-            type(document["format_version"]) is int
-            and document["format_version"] == 1
+            type(version) is int
+            and (
+                version == 1
+                or (version == 2 and engine == "sql_server")
+            )
         )
 
         identity = document["identity"]
@@ -285,6 +299,7 @@ def _load_approval(
         _require(0 < len(objects) <= MAX_OBJECTS)
 
         parsed = []
+        technical_fields = []
         total_fields = 0
 
         for obj in objects:
@@ -307,7 +322,47 @@ def _load_approval(
             fields = []
 
             for item in obj["fields"]:
-                _keys(item, {"name", "ordinal"})
+                if version == 1:
+                    _keys(item, {"name", "ordinal"})
+                else:
+                    _keys(
+                        item,
+                        {
+                            "name",
+                            "ordinal",
+                            "native_data_type",
+                            "max_length",
+                            "numeric_precision",
+                            "numeric_scale",
+                            "is_nullable",
+                            "is_primary_key",
+                            "is_unique",
+                        },
+                    )
+
+                    technical = ApprovedTechnicalField(
+                        name=_text(item["name"]),
+                        ordinal=_positive(item["ordinal"]),
+                        native_data_type=_text(
+                            item["native_data_type"]
+                        ),
+                        max_length=item["max_length"],
+                        numeric_precision=item["numeric_precision"],
+                        numeric_scale=item["numeric_scale"],
+                        is_nullable=item["is_nullable"],
+                        is_primary_key=item["is_primary_key"],
+                        is_unique=item["is_unique"],
+                    )
+
+                    _validate_technical_field(technical, engine)
+
+                    technical_fields.append(
+                        (
+                            _text(obj["schema"]),
+                            _text(obj["name"]),
+                            technical,
+                        )
+                    )
 
                 fields.append(
                     InventoryField(
@@ -349,6 +404,8 @@ def _load_approval(
                 objects=parsed,
             ),
             manifest_sha256=digest,
+            format_version=version,
+            technical_fields=tuple(technical_fields),
         )
 
     except DiscoveryApprovalError:

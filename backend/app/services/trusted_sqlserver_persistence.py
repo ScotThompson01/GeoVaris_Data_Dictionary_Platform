@@ -49,6 +49,12 @@ from app.services.trusted_database_verification import (
 )
 
 
+from app.services.technical_metadata_approval import (
+    ApprovedTechnicalField,
+    verify_technical_field,
+)
+
+
 class TrustedSQLServerPersistenceError(ValueError):
     """Sanitized SQL Server persistence failure."""
 
@@ -58,6 +64,56 @@ def _require(condition: bool) -> None:
         raise TrustedSQLServerPersistenceError(
             "Trusted SQL Server persistence requirements not met."
         )
+
+
+def _verify_technical_approval(approval, normalized):
+    """Compare every approved technical field before staging."""
+
+    _require(type(approval.format_version) is int)
+    _require(type(approval.technical_fields) is tuple)
+
+    if approval.format_version == 1:
+        _require(not approval.technical_fields)
+        return
+
+    _require(approval.format_version == 2)
+
+    expected = {}
+
+    for entry in approval.technical_fields:
+        _require(type(entry) is tuple and len(entry) == 3)
+
+        schema, name, technical = entry
+
+        _require(type(schema) is str and bool(schema))
+        _require(type(name) is str and bool(name))
+        _require(type(technical) is ApprovedTechnicalField)
+
+        key = (schema, name, technical.name)
+
+        _require(key not in expected)
+        expected[key] = technical
+
+    _require(bool(expected))
+    _require(len(expected) == normalized.field_count)
+
+    for obj in normalized.objects:
+        for observed in obj.fields:
+            key = (
+                obj.schema_name,
+                obj.object_name,
+                observed.field_name,
+            )
+
+            _require(key in expected)
+
+            verify_technical_field(
+                approved=expected.pop(key),
+                observed=observed,
+                source_type="sql_server",
+            )
+
+    _require(not expected)
 
 
 def _reject_catalog_conflicts(
@@ -242,6 +298,8 @@ def stage_verified_sqlserver_discovery(
                 verified.inventory_revision
                 == approval.inventory.inventory_revision
             )
+
+            _verify_technical_approval(approval, normalized)
 
             _reject_catalog_conflicts(
                 db,
