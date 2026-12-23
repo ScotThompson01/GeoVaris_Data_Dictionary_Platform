@@ -32,7 +32,12 @@ from app.services.database_scope_verification import (
     DatabaseSessionScopeEvidence,
 )
 from app.services.database_discovery_approval import (
+    DatabaseDiscoveryApproval,
     load_database_discovery_approval,
+)
+from app.services.technical_metadata_approval import (
+    ApprovedTechnicalField,
+    verify_technical_field,
 )
 
 
@@ -47,6 +52,56 @@ def _require(condition):
         )
 
 
+def _verify_technical_approval(approval, normalized):
+    """Compare every approved technical field before staging."""
+
+    _require(type(approval.format_version) is int)
+    _require(type(approval.technical_fields) is tuple)
+
+    if approval.format_version == 1:
+        _require(not approval.technical_fields)
+        return
+
+    _require(approval.format_version == 2)
+
+    expected = {}
+
+    for entry in approval.technical_fields:
+        _require(type(entry) is tuple and len(entry) == 3)
+
+        schema, name, technical = entry
+
+        _require(type(schema) is str and bool(schema))
+        _require(type(name) is str and bool(name))
+        _require(type(technical) is ApprovedTechnicalField)
+
+        key = (schema, name, technical.name)
+
+        _require(key not in expected)
+        expected[key] = technical
+
+    _require(bool(expected))
+    _require(len(expected) == normalized.field_count)
+
+    for obj in normalized.objects:
+        for observed in obj.fields:
+            key = (
+                obj.schema_name,
+                obj.object_name,
+                observed.field_name,
+            )
+
+            _require(key in expected)
+
+            verify_technical_field(
+                approved=expected.pop(key),
+                observed=observed,
+                source_type="postgresql",
+            )
+
+    _require(not expected)
+
+
 def stage_trusted_postgresql_discovery(
     db: Session,
     *,
@@ -56,6 +111,7 @@ def stage_trusted_postgresql_discovery(
     password: SecretStr,
     approved_identity: ApprovedDatabaseIdentity,
     approved_inventory: ApprovedMetadataInventory | None = None,
+    deployment_approval: DatabaseDiscoveryApproval | None = None,
 ) -> Scan:
     """Stage non-destructive draft metadata in a caller-owned transaction.
 
@@ -90,6 +146,23 @@ def stage_trusted_postgresql_discovery(
     try:
         with db.begin_nested():
             observation_options = {}
+
+            if deployment_approval is not None:
+                _require(
+                    type(deployment_approval)
+                    is DatabaseDiscoveryApproval
+                )
+                _require(approved_inventory is not None)
+                _require(
+                    deployment_approval.identity == approved_identity
+                )
+                _require(
+                    deployment_approval.inventory == approved_inventory
+                )
+                _require(
+                    deployment_approval.identity.source_type
+                    == "postgresql"
+                )
 
             if approved_inventory is not None:
                 _require(
@@ -200,6 +273,12 @@ def stage_trusted_postgresql_discovery(
 
                 _require(verified.history_eligible is False)
 
+            if deployment_approval is not None:
+                _verify_technical_approval(
+                    deployment_approval,
+                    normalized,
+                )
+
             # Reject namespace ambiguity rather than create a duplicate
             # alongside an existing catalog-qualified dictionary record.
 
@@ -297,6 +376,7 @@ def stage_verified_postgresql_discovery(
             password=password,
             approved_identity=approval.identity,
             approved_inventory=approval.inventory,
+            deployment_approval=approval,
         )
 
         # Re-read the pinned deployment approval before returning.

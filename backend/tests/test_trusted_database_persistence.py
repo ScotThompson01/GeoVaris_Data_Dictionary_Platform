@@ -499,3 +499,492 @@ def test_verified_inventory_mismatch(
 
     persist.assert_not_called()
     db.rollback.assert_called_once()
+
+
+# WP8 PostgreSQL version 2 technical approval integration.
+
+
+@pytest.fixture
+def wp8_approval(inventory_staged, tmp_path, monkeypatch):
+    import json
+    from hashlib import sha256
+
+    from app.services import database_discovery_approval as loader
+
+    db, args, observe, persist, auth = inventory_staged
+    identity = args["approved_identity"]
+
+    technical = {
+        "name": "amount",
+        "ordinal": 1,
+        "native_data_type": "numeric(8,-2)",
+        "max_length": None,
+        "numeric_precision": 8,
+        "numeric_scale": -2,
+        "is_nullable": True,
+        "is_primary_key": False,
+        "is_unique": False,
+    }
+
+    document = {
+        "format_version": 2,
+        "identity": {
+            "project_id": str(identity.project_id),
+            "data_source_id": str(identity.data_source_id),
+            "source_type": "postgresql",
+            "connection_revision": 1,
+            "principal": "reader",
+            "server_identity": "123",
+            "database_identity": "456",
+            "trust_fingerprint": "a" * 64,
+            "visibility_policy_id": "synthetic-policy",
+            "visibility_policy_revision": 1,
+        },
+        "inventory": {
+            "inventory_revision": 1,
+            "schemas": ["approved", "empty"],
+            "objects": [
+                {
+                    "schema": "approved",
+                    "name": "items",
+                    "object_type": "table",
+                    "fields": [technical],
+                }
+            ],
+        },
+    }
+
+    path = tmp_path / "postgresql-v2.json"
+
+    def write():
+        raw = json.dumps(document).encode("utf-8")
+        path.write_bytes(raw)
+
+        monkeypatch.setenv(loader.PATH_ENV, str(path))
+        monkeypatch.setenv(
+            loader.HASH_ENV,
+            sha256(raw).hexdigest(),
+        )
+
+    def load():
+        return loader.load_database_discovery_approval(
+            data_source_id=identity.data_source_id,
+        )
+
+    def run():
+        return service.stage_verified_postgresql_discovery(
+            db,
+            user_id=args["user_id"],
+            data_source_id=identity.data_source_id,
+            username=args["username"],
+            password=args["password"],
+        )
+
+    write()
+
+    return {
+        "db": db,
+        "args": args,
+        "observe": observe,
+        "persist": persist,
+        "auth": auth,
+        "document": document,
+        "technical": technical,
+        "write": write,
+        "load": load,
+        "run": run,
+        "path": path,
+        "loader": loader,
+    }
+
+
+def test_wp8_postgresql_v2_manifest(wp8_approval):
+    ctx = wp8_approval
+    approval = ctx["load"]()
+
+    assert approval.format_version == 2
+    assert approval.identity.source_type == "postgresql"
+    assert len(approval.technical_fields) == 1
+
+    schema, name, field = approval.technical_fields[0]
+
+    assert schema == "approved"
+    assert name == "items"
+    assert field.name == "amount"
+    assert field.ordinal == 1
+    assert field.numeric_scale == -2
+    assert field.numeric_precision == 8
+    assert field.is_nullable is True
+    assert field.is_primary_key is False
+    assert field.is_unique is False
+
+
+def test_wp8_postgresql_v2_staging(wp8_approval):
+    ctx = wp8_approval
+
+    result = ctx["run"]()
+
+    assert result.status == "completed"
+    ctx["persist"].assert_called_once()
+    ctx["auth"].assert_called_once()
+
+    assert (
+        ctx["observe"].call_args.kwargs["capture_visible_schemas"]
+        is True
+    )
+
+    ctx["db"].commit.assert_not_called()
+    ctx["db"].rollback.assert_not_called()
+
+
+def test_wp8_postgresql_v1_compatible(wp8_approval):
+    ctx = wp8_approval
+    ctx["document"]["format_version"] = 1
+
+    field = ctx["technical"]
+
+    for key in tuple(field):
+        if key not in ("name", "ordinal"):
+            del field[key]
+
+    ctx["write"]()
+
+    approval = ctx["load"]()
+
+    assert approval.format_version == 1
+    assert approval.technical_fields == ()
+
+    result = ctx["run"]()
+
+    assert result.status == "completed"
+    ctx["persist"].assert_called_once()
+    ctx["db"].commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "attribute,value",
+    [
+        ("native_data_type", "numeric(9,-2)"),
+        ("max_length", 100),
+        ("numeric_precision", 9),
+        ("numeric_scale", -3),
+        ("is_nullable", False),
+        ("is_primary_key", True),
+        ("is_unique", True),
+    ],
+)
+def test_wp8_technical_drift_before_writes(
+    wp8_approval, attribute, value
+):
+    ctx = wp8_approval
+    ctx["technical"][attribute] = value
+    ctx["write"]()
+
+    # Confirm that the manifest itself is valid.
+    assert ctx["load"]().format_version == 2
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        ctx["run"]()
+
+    ctx["observe"].assert_called_once()
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
+    ctx["db"].flush.assert_not_called()
+    ctx["db"].commit.assert_not_called()
+    assert ctx["db"].rollback.called
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "native_data_type",
+        "max_length",
+        "numeric_precision",
+        "numeric_scale",
+        "is_nullable",
+        "is_primary_key",
+        "is_unique",
+    ],
+)
+def test_wp8_missing_technical_property(
+    wp8_approval, attribute
+):
+    ctx = wp8_approval
+    del ctx["technical"][attribute]
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+    ctx["persist"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "attribute,value",
+    [
+        ("native_data_type", ""),
+        ("native_data_type", None),
+        ("max_length", -1),
+        ("max_length", True),
+        ("numeric_precision", -1),
+        ("numeric_precision", False),
+        ("numeric_scale", -1001),
+        ("numeric_scale", 1001),
+        ("numeric_scale", True),
+        ("numeric_scale", "-2"),
+        ("is_nullable", 1),
+        ("is_primary_key", 0),
+        ("is_unique", None),
+    ],
+)
+def test_wp8_invalid_technical_property(
+    wp8_approval, attribute, value
+):
+    ctx = wp8_approval
+    ctx["technical"][attribute] = value
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [-1000, -2, -1, 0, 2, 1000],
+)
+def test_wp8_postgresql_numeric_scale_contract(
+    wp8_approval, scale
+):
+    ctx = wp8_approval
+    ctx["technical"]["numeric_scale"] = scale
+    ctx["write"]()
+
+    approval = ctx["load"]()
+
+    assert approval.technical_fields[0][2].numeric_scale == scale
+
+
+@pytest.mark.parametrize(
+    "version",
+    [0, 3, True, False, "2", None],
+)
+def test_wp8_invalid_manifest_version(
+    wp8_approval, version
+):
+    ctx = wp8_approval
+    ctx["document"]["format_version"] = version
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+
+def test_wp8_wrong_engine_rejected(wp8_approval):
+    ctx = wp8_approval
+    ctx["document"]["identity"]["source_type"] = "sql_server"
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+
+def test_wp8_unexpected_technical_key(wp8_approval):
+    ctx = wp8_approval
+    ctx["technical"]["unexpected"] = "synthetic"
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+
+def test_wp8_v1_rejects_technical_properties(wp8_approval):
+    ctx = wp8_approval
+    ctx["document"]["format_version"] = 1
+    ctx["write"]()
+
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
+
+
+def test_wp8_manifest_digest_rejection(wp8_approval):
+    ctx = wp8_approval
+
+    ctx["path"].write_bytes(
+        ctx["path"].read_bytes() + b"\n"
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        ctx["run"]()
+
+    ctx["observe"].assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
+    ctx["db"].rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "duplicate",
+        "schema",
+        "object",
+        "field",
+        "ordinal",
+        "extra",
+    ],
+)
+def test_wp8_technical_inventory_reconciliation(
+    wp8_approval, mutation
+):
+    ctx = wp8_approval
+    approval = ctx["load"]()
+
+    schema, name, field = approval.technical_fields[0]
+
+    entries = approval.technical_fields
+
+    if mutation == "missing":
+        entries = ()
+    elif mutation == "duplicate":
+        entries = entries + entries
+    elif mutation == "schema":
+        entries = (("other", name, field),)
+    elif mutation == "object":
+        entries = ((schema, "other", field),)
+    elif mutation == "field":
+        entries = (
+            (schema, name, replace(field, name="other")),
+        )
+    elif mutation == "ordinal":
+        entries = (
+            (schema, name, replace(field, ordinal=2)),
+        )
+    elif mutation == "extra":
+        entries = entries + (
+            (schema, name, replace(field, name="extra")),
+        )
+
+    altered = replace(
+        approval,
+        technical_fields=entries,
+    )
+
+    normalized = normalize_protected_metadata(
+        ctx["observe"].return_value
+    )
+
+    from app.services.technical_metadata_approval import (
+        TechnicalMetadataApprovalError,
+    )
+
+    with pytest.raises(
+        (
+            service.TrustedDatabasePersistenceError,
+            TechnicalMetadataApprovalError,
+        )
+    ):
+        service._verify_technical_approval(
+            altered,
+            normalized,
+        )
+
+
+def test_wp8_deployment_identity_binding(wp8_approval):
+    ctx = wp8_approval
+    approval = ctx["load"]()
+
+    altered = replace(
+        approval,
+        identity=replace(
+            approval.identity,
+            project_id=uuid4(),
+        ),
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        service.stage_trusted_postgresql_discovery(
+            ctx["db"],
+            **ctx["args"],
+            deployment_approval=altered,
+        )
+
+    ctx["observe"].assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
+    assert ctx["db"].rollback.called
+
+
+def test_wp8_deployment_inventory_binding(wp8_approval):
+    ctx = wp8_approval
+    approval = ctx["load"]()
+
+    altered = replace(
+        approval,
+        inventory=replace(
+            approval.inventory,
+            inventory_revision=2,
+        ),
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        service.stage_trusted_postgresql_discovery(
+            ctx["db"],
+            **ctx["args"],
+            deployment_approval=altered,
+        )
+
+    ctx["observe"].assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
+    assert ctx["db"].rollback.called
+
+
+def test_wp8_approval_revalidation(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+    approval = ctx["load"]()
+
+    changed = replace(
+        approval,
+        manifest_sha256="b" * 64,
+    )
+
+    reload_approval = MagicMock(
+        side_effect=[approval, changed]
+    )
+
+    monkeypatch.setattr(
+        service,
+        "load_database_discovery_approval",
+        reload_approval,
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        ctx["run"]()
+
+    assert reload_approval.call_count == 2
+    ctx["persist"].assert_called_once()
+    ctx["db"].commit.assert_not_called()
+    assert ctx["db"].rollback.called
+
+
+def test_wp8_version_one_cannot_carry_technical_evidence(
+    wp8_approval,
+):
+    ctx = wp8_approval
+    approval = replace(
+        ctx["load"](),
+        format_version=1,
+    )
+
+    normalized = normalize_protected_metadata(
+        ctx["observe"].return_value
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        service._verify_technical_approval(
+            approval,
+            normalized,
+        )

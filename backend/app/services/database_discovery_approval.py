@@ -217,7 +217,7 @@ def _load_approval(
             type(version) is int
             and (
                 version == 1
-                or (version == 2 and engine == "sql_server")
+                or (version == 2 and engine in ("sql_server", "postgresql"))
             )
         )
 
