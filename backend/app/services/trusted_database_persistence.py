@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.models.data_source import DataSource
 from app.models.postgresql_connection_identity import PostgreSQLConnectionIdentity
+from app.models.project_access import ProjectAccess
 from app.models.scan import Scan
 from app.models.source_object import SourceObject
 from app.services.database_scope_verification import build_postgresql_registered_scope
@@ -100,6 +101,40 @@ def _verify_technical_approval(approval, normalized):
             )
 
     _require(not expected)
+
+
+def _lock_postgresql_management_grant(
+    db: Session,
+    *,
+    user_id: UUID,
+    project_id: UUID,
+) -> None:
+    """Revalidate and lock the management grant before metadata writes.
+
+    The caller owns the outer transaction. PostgreSQL retains this
+    shared row lock through savepoint release until the outer
+    transaction commits or rolls back.
+
+    A concurrent update or deletion of the grant must serialize
+    against this operation.
+    """
+
+    grant_id = db.scalar(
+        select(ProjectAccess.id)
+        .where(
+            ProjectAccess.user_id == user_id,
+            ProjectAccess.project_id == project_id,
+            ProjectAccess.can_manage_data_source_connections.is_(True),
+        )
+        .with_for_update(read=True)
+        .execution_options(autoflush=False)
+    )
+
+    if grant_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Data source connection management permission required.",
+        )
 
 
 def stage_trusted_postgresql_discovery(
@@ -293,6 +328,15 @@ def stage_trusted_postgresql_discovery(
                 ).all()
 
                 _require(not conflicts)
+
+            # Revalidate the current permission immediately before
+            # the first metadata write and retain the grant lock
+            # until the caller completes the outer transaction.
+            _lock_postgresql_management_grant(
+                db,
+                user_id=user_id,
+                project_id=source.project_id,
+            )
 
             scan = Scan(
                 data_source_id=data_source_id,

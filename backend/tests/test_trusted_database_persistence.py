@@ -231,6 +231,7 @@ def staged(setup, monkeypatch):
     db.scalar.side_effect = [
         source,
         object(),
+        uuid4(),  # Final locked project management grant.
     ]
 
     db.scalars.return_value.all.return_value = []
@@ -988,3 +989,325 @@ def test_wp8_version_one_cannot_carry_technical_evidence(
             approval,
             normalized,
         )
+
+
+# WP9 PostgreSQL transaction-scoped authorization protection.
+
+
+def test_wp9_shared_permission_lock_sql():
+    from sqlalchemy.dialects import postgresql
+
+    db = MagicMock()
+    db.scalar.return_value = uuid4()
+
+    user_id = uuid4()
+    project_id = uuid4()
+
+    service._lock_postgresql_management_grant(
+        db,
+        user_id=user_id,
+        project_id=project_id,
+    )
+
+    db.scalar.assert_called_once()
+
+    statement = db.scalar.call_args.args[0]
+
+    compiled = statement.compile(
+        dialect=postgresql.dialect()
+    )
+
+    sql = " ".join(str(compiled).lower().split())
+
+    assert "project_access" in sql
+    assert "for share" in sql
+    assert "for key share" not in sql
+    assert "skip locked" not in sql
+    assert "nowait" not in sql
+    assert "can_manage_data_source_connections is true" in sql
+
+    assert user_id in compiled.params.values()
+    assert project_id in compiled.params.values()
+
+    assert statement.get_execution_options()["autoflush"] is False
+
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+def test_wp9_missing_management_grant():
+    from fastapi import HTTPException
+
+    db = MagicMock()
+    db.scalar.return_value = None
+
+    with pytest.raises(HTTPException) as error:
+        service._lock_postgresql_management_grant(
+            db,
+            user_id=uuid4(),
+            project_id=uuid4(),
+        )
+
+    assert error.value.status_code == 403
+
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_wp9_present_management_grant():
+    db = MagicMock()
+    db.scalar.return_value = uuid4()
+
+    result = service._lock_postgresql_management_grant(
+        db,
+        user_id=uuid4(),
+        project_id=uuid4(),
+    )
+
+    assert result is None
+    db.scalar.assert_called_once()
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    ["staged", "inventory_staged"],
+)
+def test_wp9_revocation_before_staging(
+    request, fixture_name
+):
+    from fastapi import HTTPException
+
+    db, args, observe, persist, auth = (
+        request.getfixturevalue(fixture_name)
+    )
+
+    approved = args["approved_identity"]
+
+    source = DataSource(
+        id=approved.data_source_id,
+        project_id=approved.project_id,
+    )
+
+    db.scalar.side_effect = [source, object(), None]
+
+    with pytest.raises(HTTPException) as error:
+        service.stage_trusted_postgresql_discovery(
+            db,
+            **args,
+        )
+
+    assert error.value.status_code == 403
+    assert db.scalar.call_count == 3
+
+    observe.assert_called_once()
+    auth.assert_called_once()
+    persist.assert_not_called()
+
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    ["staged", "inventory_staged"],
+)
+def test_wp9_permission_lock_precedes_writes(
+    request, fixture_name, monkeypatch
+):
+    db, args, observe, persist, auth = (
+        request.getfixturevalue(fixture_name)
+    )
+
+    expected = args["approved_identity"]
+
+    events = []
+
+    original = service._lock_postgresql_management_grant
+
+    def record_lock(session, *, user_id, project_id):
+        assert session is db
+        assert user_id == args["user_id"]
+        assert project_id == expected.project_id
+
+        original(
+            session,
+            user_id=user_id,
+            project_id=project_id,
+        )
+
+        events.append("locked")
+
+    def record_add(item):
+        assert events == ["locked"]
+        events.append("add")
+
+    def record_flush():
+        assert "locked" in events
+        events.append("flush")
+
+    def record_persist(*a, **kw):
+        assert "locked" in events
+        assert "add" in events
+        events.append("persist")
+
+    monkeypatch.setattr(
+        service,
+        "_lock_postgresql_management_grant",
+        record_lock,
+    )
+
+    db.add.side_effect = record_add
+    db.flush.side_effect = record_flush
+    persist.side_effect = record_persist
+
+    result = service.stage_trusted_postgresql_discovery(
+        db,
+        **args,
+    )
+
+    assert result.status == "completed"
+
+    assert events[0] == "locked"
+    assert events.count("locked") == 1
+    assert events.index("locked") < events.index("add")
+    assert events.index("locked") < events.index("persist")
+
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    ["staged", "inventory_staged"],
+)
+def test_wp9_permission_lock_failure_rolls_back(
+    request, fixture_name
+):
+    db, args, observe, persist, auth = (
+        request.getfixturevalue(fixture_name)
+    )
+
+    approved = args["approved_identity"]
+
+    source = DataSource(
+        id=approved.data_source_id,
+        project_id=approved.project_id,
+    )
+
+    db.scalar.side_effect = [
+        source,
+        object(),
+        RuntimeError("Synthetic permission lock failure"),
+    ]
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        service.stage_trusted_postgresql_discovery(
+            db,
+            **args,
+        )
+
+    persist.assert_not_called()
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
+
+
+def test_wp9_verified_v2_revocation(wp8_approval):
+    from fastapi import HTTPException
+
+    ctx = wp8_approval
+    db = ctx["db"]
+    approved = ctx["args"]["approved_identity"]
+
+    source = DataSource(
+        id=approved.data_source_id,
+        project_id=approved.project_id,
+    )
+
+    db.scalar.side_effect = [source, object(), None]
+
+    with pytest.raises(HTTPException) as error:
+        ctx["run"]()
+
+    assert error.value.status_code == 403
+
+    ctx["observe"].assert_called_once()
+    ctx["persist"].assert_not_called()
+
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+    assert db.rollback.called
+
+
+def test_wp9_verified_v2_permission_lock(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+
+    original = service._lock_postgresql_management_grant
+
+    tracker = MagicMock(wraps=original)
+
+    monkeypatch.setattr(
+        service,
+        "_lock_postgresql_management_grant",
+        tracker,
+    )
+
+    result = ctx["run"]()
+
+    assert result.status == "completed"
+    tracker.assert_called_once()
+
+    assert tracker.call_args.args[0] is ctx["db"]
+
+    assert tracker.call_args.kwargs["user_id"] == (
+        ctx["args"]["user_id"]
+    )
+
+    assert tracker.call_args.kwargs["project_id"] == (
+        ctx["args"]["approved_identity"].project_id
+    )
+
+    ctx["persist"].assert_called_once()
+
+    ctx["db"].commit.assert_not_called()
+    ctx["db"].rollback.assert_not_called()
+
+
+def test_wp9_technical_rejection_before_permission_lock(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+
+    ctx["technical"]["numeric_scale"] = -3
+    ctx["write"]()
+
+    tracker = MagicMock()
+
+    monkeypatch.setattr(
+        service,
+        "_lock_postgresql_management_grant",
+        tracker,
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        ctx["run"]()
+
+    tracker.assert_not_called()
+    ctx["persist"].assert_not_called()
+
+    ctx["db"].add.assert_not_called()
+    ctx["db"].flush.assert_not_called()
+    ctx["db"].commit.assert_not_called()
+
+    assert ctx["db"].rollback.called
