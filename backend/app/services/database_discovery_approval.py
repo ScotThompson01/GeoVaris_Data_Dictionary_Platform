@@ -95,7 +95,7 @@ class DatabaseDiscoveryApproval:
     identity: ApprovedDatabaseIdentity = field(repr=False)
     inventory: ApprovedMetadataInventory = field(repr=False)
     manifest_sha256: str = field(repr=False)
-    format_version: int = 1
+    format_version: int
     technical_fields: tuple[
         tuple[str, str, ApprovedTechnicalField], ...
     ] = field(default=(), repr=False)
@@ -213,13 +213,7 @@ def _load_approval(
 
         version = document["format_version"]
 
-        _require(
-            type(version) is int
-            and (
-                version == 1
-                or (version == 2 and engine in ("sql_server", "postgresql"))
-            )
-        )
+        _require(type(version) is int and version == 2)
 
         identity = document["identity"]
 
@@ -322,47 +316,44 @@ def _load_approval(
             fields = []
 
             for item in obj["fields"]:
-                if version == 1:
-                    _keys(item, {"name", "ordinal"})
-                else:
-                    _keys(
-                        item,
-                        {
-                            "name",
-                            "ordinal",
-                            "native_data_type",
-                            "max_length",
-                            "numeric_precision",
-                            "numeric_scale",
-                            "is_nullable",
-                            "is_primary_key",
-                            "is_unique",
-                        },
-                    )
+                _keys(
+                    item,
+                    {
+                        "name",
+                        "ordinal",
+                        "native_data_type",
+                        "max_length",
+                        "numeric_precision",
+                        "numeric_scale",
+                        "is_nullable",
+                        "is_primary_key",
+                        "is_unique",
+                    },
+                )
 
-                    technical = ApprovedTechnicalField(
-                        name=_text(item["name"]),
-                        ordinal=_positive(item["ordinal"]),
-                        native_data_type=_text(
-                            item["native_data_type"]
-                        ),
-                        max_length=item["max_length"],
-                        numeric_precision=item["numeric_precision"],
-                        numeric_scale=item["numeric_scale"],
-                        is_nullable=item["is_nullable"],
-                        is_primary_key=item["is_primary_key"],
-                        is_unique=item["is_unique"],
-                    )
+                technical = ApprovedTechnicalField(
+                    name=_text(item["name"]),
+                    ordinal=_positive(item["ordinal"]),
+                    native_data_type=_text(
+                        item["native_data_type"]
+                    ),
+                    max_length=item["max_length"],
+                    numeric_precision=item["numeric_precision"],
+                    numeric_scale=item["numeric_scale"],
+                    is_nullable=item["is_nullable"],
+                    is_primary_key=item["is_primary_key"],
+                    is_unique=item["is_unique"],
+                )
 
-                    _validate_technical_field(technical, engine)
+                _validate_technical_field(technical, engine)
 
-                    technical_fields.append(
-                        (
-                            _text(obj["schema"]),
-                            _text(obj["name"]),
-                            technical,
-                        )
+                technical_fields.append(
+                    (
+                        _text(obj["schema"]),
+                        _text(obj["name"]),
+                        technical,
                     )
+                )
 
                 fields.append(
                     InventoryField(

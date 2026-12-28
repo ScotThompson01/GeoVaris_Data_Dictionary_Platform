@@ -650,16 +650,39 @@ def test_wp8_postgresql_v1_compatible(wp8_approval):
 
     ctx["write"]()
 
-    approval = ctx["load"]()
+    with pytest.raises(ctx["loader"].DiscoveryApprovalError):
+        ctx["load"]()
 
-    assert approval.format_version == 1
-    assert approval.technical_fields == ()
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        ctx["run"]()
 
-    result = ctx["run"]()
-
-    assert result.status == "completed"
-    ctx["persist"].assert_called_once()
+    ctx["observe"].assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
     ctx["db"].commit.assert_not_called()
+    ctx["db"].rollback.assert_called_once()
+
+
+def test_wp10_rejects_legacy_postgresql_approval(wp8_approval):
+    ctx = wp8_approval
+
+    legacy = replace(
+        ctx["load"](),
+        format_version=1,
+        technical_fields=(),
+    )
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        service.stage_trusted_postgresql_discovery(
+            ctx["db"],
+            **ctx["args"],
+            deployment_approval=legacy,
+        )
+
+    ctx["persist"].assert_not_called()
+    ctx["db"].add.assert_not_called()
+    ctx["db"].commit.assert_not_called()
+    ctx["db"].rollback.assert_called_once()
 
 
 @pytest.mark.parametrize(

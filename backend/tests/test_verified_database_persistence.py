@@ -20,7 +20,7 @@ def manifest(tmp_path, monkeypatch):
     source = uuid4()
 
     document = {
-        "format_version": 1,
+        "format_version": 2,
         "identity": {
             "project_id": str(uuid4()),
             "data_source_id": str(source),
@@ -42,7 +42,17 @@ def manifest(tmp_path, monkeypatch):
                     "name": "items",
                     "object_type": "table",
                     "fields": [
-                        {"name": "id", "ordinal": 1},
+                        {
+                            "name": "id",
+                            "ordinal": 1,
+                            "native_data_type": "integer",
+                            "max_length": None,
+                            "numeric_precision": 10,
+                            "numeric_scale": 0,
+                            "is_nullable": False,
+                            "is_primary_key": True,
+                            "is_unique": True,
+                        },
                     ],
                 }
             ],
@@ -85,6 +95,21 @@ def test_valid_manifest(manifest):
 
     assert approval.identity.data_source_id == source
     assert approval.inventory.schemas == ("approved", "empty")
+    assert approval.format_version == 2
+    assert len(approval.technical_fields) == 1
+
+    schema, name, technical = approval.technical_fields[0]
+
+    assert (schema, name) == ("approved", "items")
+    assert technical.name == "id"
+    assert technical.ordinal == 1
+    assert technical.native_data_type == "integer"
+    assert technical.numeric_precision == 10
+    assert technical.numeric_scale == 0
+    assert technical.max_length is None
+    assert technical.is_nullable is False
+    assert technical.is_primary_key is True
+    assert technical.is_unique is True
     assert approval.inventory.objects[0].fields[0].name == "id"
     assert approval.manifest_sha256 == sha256(
         path.read_bytes()
@@ -163,9 +188,17 @@ def test_hard_link_rejected(manifest, tmp_path):
 
 
 def test_duplicate_json_key(manifest):
-    source, _, _, write = manifest
+    source, document, _, write = manifest
 
-    write(b'{"format_version":1,"format_version":1}')
+    raw = json.dumps(document)
+    assert raw.count('"format_version": 2') == 1
+    raw = raw.replace(
+        '"format_version": 2',
+        '"format_version": 2, "format_version": 2',
+        1,
+    )
+    assert raw.count('"format_version": 2') == 2
+    write(raw.encode("utf-8"))
 
     with pytest.raises(loader.DiscoveryApprovalError):
         load(source)

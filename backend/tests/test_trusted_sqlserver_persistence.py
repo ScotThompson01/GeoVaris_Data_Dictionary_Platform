@@ -20,6 +20,9 @@ from app.models.sqlserver_connection_identity import (
 
 from app.services import trusted_sqlserver_persistence as service
 
+from app.services.technical_metadata_approval import (
+    ApprovedTechnicalField,
+)
 from app.services.database_discovery_approval import (
     DatabaseDiscoveryApproval,
 )
@@ -151,6 +154,24 @@ def staged(monkeypatch):
         identity=approved_identity,
         inventory=inventory,
         manifest_sha256="b" * 64,
+        format_version=2,
+        technical_fields=(
+            (
+                "dbo",
+                "customers",
+                ApprovedTechnicalField(
+                    name="id",
+                    ordinal=1,
+                    native_data_type="int",
+                    max_length=None,
+                    numeric_precision=10,
+                    numeric_scale=0,
+                    is_nullable=False,
+                    is_primary_key=True,
+                    is_unique=True,
+                ),
+            ),
+        ),
     )
 
     policy = SQLServerDeploymentPolicy(
@@ -664,6 +685,13 @@ def _wp6_multiple_objects(staged):
     approval = replace(
         staged.approval,
         inventory=inventory,
+        technical_fields=staged.approval.technical_fields + (
+            (
+                "dbo",
+                "accounts",
+                staged.approval.technical_fields[0][2],
+            ),
+        ),
     )
 
     staged.observe.return_value = observation
@@ -1305,15 +1333,31 @@ def test_wp7_manifest_v1_compatibility(staged, wp7_manifest):
     wp7_manifest.field.update(name="id", ordinal=1)
     wp7_manifest.publish()
 
-    approval = wp7_manifest.load()
+    with pytest.raises(wp7_manifest.loader.DiscoveryApprovalError):
+        wp7_manifest.load()
 
-    assert approval.format_version == 1
-    assert approval.technical_fields == ()
+    with pytest.raises(ERROR):
+        run(staged)
 
-    scan = run(staged)
+    staged.observe.assert_not_called()
+    staged.persist.assert_not_called()
+    staged.db.add.assert_not_called()
+    assert_rolled_back(staged)
 
-    assert scan.status == "completed"
-    staged.persist.assert_called_once()
+
+def test_wp10_rejects_legacy_sqlserver_approval(staged):
+    staged.load_approval.return_value = replace(
+        staged.approval,
+        format_version=1,
+        technical_fields=(),
+    )
+
+    with pytest.raises(ERROR):
+        run(staged)
+
+    staged.db.add.assert_not_called()
+    staged.persist.assert_not_called()
+    assert_rolled_back(staged)
 
 
 def test_wp7_manifest_digest_change_rejected(staged, wp7_manifest):

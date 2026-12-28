@@ -19,7 +19,7 @@ SQL_HASH = "GEOVARIS_SQLSERVER_DISCOVERY_APPROVAL_SHA256"
 @pytest.fixture
 def document():
     return {
-        "format_version": 1,
+        "format_version": 2,
         "identity": {
             "project_id": str(UUID(int=1)),
             "data_source_id": str(SOURCE_ID),
@@ -41,7 +41,17 @@ def document():
                     "name": "customers",
                     "object_type": "table",
                     "fields": [
-                        {"name": "id", "ordinal": 1},
+                        {
+                            "name": "id",
+                            "ordinal": 1,
+                            "native_data_type": "int",
+                            "max_length": None,
+                            "numeric_precision": 10,
+                            "numeric_scale": 0,
+                            "is_nullable": False,
+                            "is_primary_key": True,
+                            "is_unique": True,
+                        },
                     ],
                 },
             ],
@@ -99,6 +109,21 @@ def test_valid_sqlserver_approval(document, provision):
     approval = load()
 
     assert approval.identity.source_type == "sql_server"
+    assert approval.format_version == 2
+    assert len(approval.technical_fields) == 1
+
+    schema, name, technical = approval.technical_fields[0]
+
+    assert (schema, name) == ("dbo", "customers")
+    assert technical.name == "id"
+    assert technical.ordinal == 1
+    assert technical.native_data_type == "int"
+    assert technical.numeric_precision == 10
+    assert technical.numeric_scale == 0
+    assert technical.max_length is None
+    assert technical.is_nullable is False
+    assert technical.is_primary_key is True
+    assert technical.is_unique is True
     assert approval.identity.data_source_id == SOURCE_ID
     assert approval.identity.database_identity == "5"
     assert approval.manifest_sha256 == digest
@@ -231,10 +256,13 @@ def test_unknown_credential_property(document, provision):
 
 def test_duplicate_json_key(document, provision):
     raw = json.dumps(document)
+    assert raw.count('"format_version": 2') == 1
     raw = raw.replace(
-        '"format_version": 1',
-        '"format_version": 1, "format_version": 1',
+        '"format_version": 2',
+        '"format_version": 2, "format_version": 2',
+        1,
     )
+    assert raw.count('"format_version": 2') == 2
     provision(document, raw=raw.encode("utf-8"))
     reject()
 

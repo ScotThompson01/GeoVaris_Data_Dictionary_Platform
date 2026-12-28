@@ -59,10 +59,6 @@ def _verify_technical_approval(approval, normalized):
     _require(type(approval.format_version) is int)
     _require(type(approval.technical_fields) is tuple)
 
-    if approval.format_version == 1:
-        _require(not approval.technical_fields)
-        return
-
     _require(approval.format_version == 2)
 
     expected = {}
