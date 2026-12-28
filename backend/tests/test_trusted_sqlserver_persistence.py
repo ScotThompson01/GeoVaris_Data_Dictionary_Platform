@@ -1401,3 +1401,168 @@ def test_wp7_manifest_technical_evidence_not_in_repr(wp7_manifest):
     assert "customers" not in repr(approval)
     assert "synthetic-server" not in repr(approval)
     assert "customer_balance" not in repr(approval)
+
+
+# WP11 controlled SQL Server historical snapshot integration.
+
+def test_wp11_sql_history_default_disabled(
+    staged, monkeypatch
+):
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    scan = run(staged)
+
+    assert scan.status == "completed"
+    history.assert_not_called()
+    staged.db.commit.assert_not_called()
+
+
+def test_wp11_sql_history_enabled(
+    staged, monkeypatch
+):
+    from app.services.schema_snapshot_persistence import (
+        build_schema_snapshot,
+    )
+
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    scan = run(staged, record_history=True)
+
+    history.assert_called_once()
+    db, supplied_scan, objects = history.call_args.args
+    scope = history.call_args.kwargs["verified_scope_id"]
+
+    assert db is staged.db
+    assert supplied_scan is scan
+    assert scan.status == "completed"
+    assert scan.completed_at is not None
+    assert scope.startswith("database:v1:")
+    assert len(scope) == len("database:v1:") + 64
+    assert len(objects) == 1
+
+    snapshot = build_schema_snapshot(
+        scan.data_source_id,
+        scope,
+        objects,
+        completeness_verified=True,
+    )
+
+    assert snapshot.scope_id == scope
+    assert snapshot.data_source_id == scan.data_source_id
+    assert len(snapshot.objects) == 1
+
+    field = snapshot.objects[0].fields[0]
+    assert field.field_name == "id"
+    assert field.numeric_precision == 10
+    assert field.numeric_scale == 0
+    assert field.is_primary_key is True
+    assert field.is_unique is True
+
+    staged.db.commit.assert_not_called()
+
+
+def test_wp11_sql_multiple_objects_one_snapshot(
+    staged, monkeypatch
+):
+    _wp6_multiple_objects(staged)
+
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    scan = run(staged, record_history=True)
+
+    history.assert_called_once()
+    objects = history.call_args.args[2]
+
+    assert len(objects) == 2
+    assert {obj.object_name for obj in objects} == {
+        "customers", "accounts",
+    }
+    assert scan.status == "completed"
+
+    staged.db.commit.assert_not_called()
+
+
+def test_wp11_sql_snapshot_failure_rolls_back(
+    staged, monkeypatch
+):
+    history = MagicMock(
+        side_effect=RuntimeError("synthetic snapshot failure")
+    )
+
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    with pytest.raises(ERROR) as caught:
+        run(staged, record_history=True)
+
+    history.assert_called_once()
+    assert "synthetic snapshot failure" not in str(caught.value)
+    assert_rolled_back(staged)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 0, 1, "true", "false", [], {}],
+)
+def test_wp11_sql_invalid_history_control(
+    staged, monkeypatch, value
+):
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    with pytest.raises(ERROR):
+        run(staged, record_history=value)
+
+    history.assert_not_called()
+    staged.persist.assert_not_called()
+    staged.db.commit.assert_not_called()
+
+
+def test_wp11_sql_no_caller_scope():
+    import inspect
+
+    signature = inspect.signature(
+        service.stage_verified_sqlserver_discovery
+    )
+
+    assert "verified_scope_id" not in signature.parameters
+    assert "scope_id" not in signature.parameters
+    assert signature.parameters["record_history"].default is False
+
+
+def test_wp11_sql_approval_change_no_history(
+    staged, monkeypatch
+):
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    staged.load_approval.side_effect = [
+        staged.approval,
+        replace(staged.approval, manifest_sha256="e" * 64),
+    ]
+
+    with pytest.raises(ERROR):
+        run(staged, record_history=True)
+
+    history.assert_not_called()
+    assert_rolled_back(staged)
+
+
+def test_wp11_sql_policy_change_no_history(
+    staged, monkeypatch
+):
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    staged.load_policy.side_effect = [
+        staged.policy,
+        replace(staged.policy, enabled=False),
+    ]
+
+    with pytest.raises(ERROR):
+        run(staged, record_history=True)
+
+    history.assert_not_called()
+    assert_rolled_back(staged)

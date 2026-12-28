@@ -1334,3 +1334,172 @@ def test_wp9_technical_rejection_before_permission_lock(
     ctx["db"].commit.assert_not_called()
 
     assert ctx["db"].rollback.called
+
+
+# WP11 controlled PostgreSQL historical snapshot integration.
+
+def _wp11_pg_run(ctx, **options):
+    args = ctx["args"]
+
+    return service.stage_verified_postgresql_discovery(
+        ctx["db"],
+        user_id=args["user_id"],
+        data_source_id=args["approved_identity"].data_source_id,
+        username=args["username"],
+        password=args["password"],
+        **options,
+    )
+
+
+def test_wp11_pg_history_default_disabled(
+    wp8_approval, monkeypatch
+):
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    scan = wp8_approval["run"]()
+
+    assert scan.status == "completed"
+    history.assert_not_called()
+    wp8_approval["db"].commit.assert_not_called()
+
+
+def test_wp11_pg_history_enabled(
+    wp8_approval, monkeypatch
+):
+    from app.services.schema_snapshot_persistence import (
+        build_schema_snapshot,
+    )
+
+    ctx = wp8_approval
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    scan = _wp11_pg_run(ctx, record_history=True)
+
+    history.assert_called_once()
+    db, supplied_scan, objects = history.call_args.args
+    scope = history.call_args.kwargs["verified_scope_id"]
+
+    assert db is ctx["db"]
+    assert supplied_scan is scan
+    assert scan.status == "completed"
+    assert scan.completed_at is not None
+    assert scope.startswith("database:v1:")
+    assert len(scope) == len("database:v1:") + 64
+    assert len(objects) == 1
+
+    snapshot = build_schema_snapshot(
+        scan.data_source_id,
+        scope,
+        objects,
+        completeness_verified=True,
+    )
+
+    assert snapshot.data_source_id == scan.data_source_id
+    assert snapshot.scope_id == scope
+    assert len(snapshot.objects) == 1
+    assert snapshot.objects[0].fields[0].numeric_scale == -2
+    assert snapshot.objects[0].fields[0].numeric_precision == 8
+
+    ctx["db"].commit.assert_not_called()
+
+
+def test_wp11_pg_snapshot_failure_rolls_back(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+
+    history = MagicMock(
+        side_effect=RuntimeError("synthetic snapshot failure")
+    )
+
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    with pytest.raises(service.TrustedDatabasePersistenceError) as caught:
+        _wp11_pg_run(ctx, record_history=True)
+
+    history.assert_called_once()
+    assert "synthetic snapshot failure" not in str(caught.value)
+    assert ctx["db"].rollback.called
+    ctx["db"].commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, 0, 1, "true", "false", [], {}],
+)
+def test_wp11_pg_invalid_history_control(
+    wp8_approval, monkeypatch, value
+):
+    ctx = wp8_approval
+    history = MagicMock()
+
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        _wp11_pg_run(ctx, record_history=value)
+
+    history.assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].commit.assert_not_called()
+
+
+def test_wp11_pg_draft_cannot_request_history():
+    import inspect
+
+    signature = inspect.signature(
+        service.stage_trusted_postgresql_discovery
+    )
+
+    assert "record_history" not in signature.parameters
+    assert "verified_scope_id" not in signature.parameters
+
+
+def test_wp11_pg_no_caller_scope():
+    import inspect
+
+    signature = inspect.signature(
+        service.stage_verified_postgresql_discovery
+    )
+
+    assert "verified_scope_id" not in signature.parameters
+    assert "scope_id" not in signature.parameters
+    assert signature.parameters["record_history"].default is False
+
+
+def test_wp11_pg_unapproved_manifest_no_history(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+
+    history = MagicMock()
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    ctx["path"].write_bytes(b"{}")
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        _wp11_pg_run(ctx, record_history=True)
+
+    history.assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].commit.assert_not_called()
+
+
+def test_wp11_pg_technical_drift_no_history(
+    wp8_approval, monkeypatch
+):
+    ctx = wp8_approval
+    history = MagicMock()
+
+    monkeypatch.setattr(service, "stage_discovery_history", history)
+
+    ctx["technical"]["numeric_scale"] = -1
+    ctx["write"]()
+
+    with pytest.raises(service.TrustedDatabasePersistenceError):
+        _wp11_pg_run(ctx, record_history=True)
+
+    history.assert_not_called()
+    ctx["persist"].assert_not_called()
+    ctx["db"].commit.assert_not_called()

@@ -1,10 +1,14 @@
-"""Internal PostgreSQL draft metadata staging; no history or API activation.
+"""Internal PostgreSQL metadata staging with controlled history.
 
 Approved identity must be independently supplied by trusted deployment
 code. This is not a request model or an approval loader. Completeness
 is not asserted. Caller owns the outer transaction and must commit
 only on success, or roll back on any failure.
 """
+
+from app.services.schema_discovery_integration import (
+    stage_discovery_history,
+)
 
 from datetime import datetime, timezone
 from uuid import UUID
@@ -133,7 +137,7 @@ def _lock_postgresql_management_grant(
         )
 
 
-def stage_trusted_postgresql_discovery(
+def _stage_postgresql_transaction(
     db: Session,
     *,
     user_id: UUID,
@@ -143,10 +147,11 @@ def stage_trusted_postgresql_discovery(
     approved_identity: ApprovedDatabaseIdentity,
     approved_inventory: ApprovedMetadataInventory | None = None,
     deployment_approval: DatabaseDiscoveryApproval | None = None,
+    record_history: bool = False,
 ) -> Scan:
     """Stage non-destructive draft metadata in a caller-owned transaction.
 
-    No deletions, profiling, history, commits or external API wiring.
+    No deletions, profiling, commits or external API wiring.
     A clean session is required. Source and registration locks are held
     until the caller ends the outer PostgreSQL transaction.
     """
@@ -176,6 +181,14 @@ def stage_trusted_postgresql_discovery(
 
     try:
         with db.begin_nested():
+            _require(type(record_history) is bool)
+
+            if record_history:
+                _require(deployment_approval is not None)
+                _require(approved_inventory is not None)
+                _require(deployment_approval.format_version == 2)
+                _require(bool(deployment_approval.technical_fields))
+
             observation_options = {}
 
             if deployment_approval is not None:
@@ -362,6 +375,26 @@ def stage_trusted_postgresql_discovery(
 
             db.flush()
 
+            if record_history:
+                _require(
+                    verified.object_count == len(normalized.objects)
+                    and verified.field_count == normalized.field_count
+                    and verified.inventory_revision
+                    == approved_inventory.inventory_revision
+                )
+
+                stage_discovery_history(
+                    db,
+                    scan,
+                    tuple(
+                        item.to_discovered_object()
+                        for item in normalized.objects
+                    ),
+                    verified_scope_id=verified.scope.scope_id,
+                )
+
+                db.flush()
+
         return scan
 
     except (HTTPException, TrustedDatabasePersistenceError):
@@ -376,6 +409,33 @@ def stage_trusted_postgresql_discovery(
         ) from None
 
 
+
+def stage_trusted_postgresql_discovery(
+    db: Session,
+    *,
+    user_id: UUID,
+    data_source_id: UUID,
+    username: str,
+    password: SecretStr,
+    approved_identity: ApprovedDatabaseIdentity,
+    approved_inventory: ApprovedMetadataInventory | None = None,
+    deployment_approval: DatabaseDiscoveryApproval | None = None,
+) -> Scan:
+    """Stage draft metadata without historical snapshot creation."""
+
+    return _stage_postgresql_transaction(
+        db,
+        user_id=user_id,
+        data_source_id=data_source_id,
+        username=username,
+        password=password,
+        approved_identity=approved_identity,
+        approved_inventory=approved_inventory,
+        deployment_approval=deployment_approval,
+        record_history=False,
+    )
+
+
 def stage_verified_postgresql_discovery(
     db: Session,
     *,
@@ -383,13 +443,14 @@ def stage_verified_postgresql_discovery(
     data_source_id: UUID,
     username: str,
     password: SecretStr,
+    record_history: bool = False,
 ) -> Scan:
     """Stage metadata using deployment-approved identity and inventory.
 
     The caller cannot provide expected identity, inventory, approval
     path or approval digest through this interface.
 
-    No API wiring, commits or historical activation.
+    History requires explicit opt-in. The caller owns the transaction.
     """
 
     _require(type(user_id) is UUID)
@@ -408,7 +469,19 @@ def stage_verified_postgresql_discovery(
             data_source_id=data_source_id,
         )
 
-        scan = stage_trusted_postgresql_discovery(
+        _require(type(record_history) is bool)
+
+        stage = (
+            _stage_postgresql_transaction
+            if record_history
+            else stage_trusted_postgresql_discovery
+        )
+
+        history_options = (
+            {"record_history": True} if record_history else {}
+        )
+
+        scan = stage(
             db,
             user_id=user_id,
             data_source_id=data_source_id,
@@ -417,6 +490,7 @@ def stage_verified_postgresql_discovery(
             approved_identity=approval.identity,
             approved_inventory=approval.inventory,
             deployment_approval=approval,
+            **history_options,
         )
 
         # Re-read the pinned deployment approval before returning.

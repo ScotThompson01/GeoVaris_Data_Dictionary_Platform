@@ -3,9 +3,13 @@
 The platform caller owns the outer transaction and must commit
 only after successful staging and any final authorization checks.
 
-No source writes, automatic commits, historical snapshots,
+History requires explicit opt-in. No source writes, automatic commits,
 profiling or API activation are performed here.
 """
+
+from app.services.schema_discovery_integration import (
+    stage_discovery_history,
+)
 
 from datetime import datetime, timezone
 from uuid import UUID
@@ -141,6 +145,7 @@ def stage_verified_sqlserver_discovery(
     data_source_id: UUID,
     username: str,
     password: SecretStr,
+    record_history: bool = False,
 ) -> Scan:
     """Stage approved SQL Server dictionary metadata.
 
@@ -151,6 +156,7 @@ def stage_verified_sqlserver_discovery(
     completion of the outer transaction.
     """
 
+    _require(type(record_history) is bool)
     _require(type(user_id) is UUID)
     _require(type(data_source_id) is UUID)
 
@@ -359,6 +365,22 @@ def stage_verified_sqlserver_discovery(
             scan.completed_at = datetime.now(timezone.utc)
 
             db.flush()
+
+            if record_history:
+                _require(approval.format_version == 2)
+                _require(bool(approval.technical_fields))
+
+                stage_discovery_history(
+                    db,
+                    scan,
+                    tuple(
+                        item.to_discovered_object()
+                        for item in normalized.objects
+                    ),
+                    verified_scope_id=verified.scope.scope_id,
+                )
+
+                db.flush()
 
         return scan
 
