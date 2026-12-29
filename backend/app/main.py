@@ -192,3 +192,18 @@ app.include_router(
     prefix="/api/v1/projects",
     tags=["data-quality-scoring"],
 )
+
+# Phase 6 WP14: read-only historical schema API.
+# Disabled unless explicitly enabled by deployment configuration.
+import os as _schema_history_os
+
+if _schema_history_os.environ.get(
+    "GEOVARIS_SCHEMA_HISTORY_API_ENABLED", ""
+) == "true":
+    from app.api.routes import schema_history
+
+    app.include_router(
+        schema_history.router,
+        prefix="/api/v1/schema-history",
+        tags=["schema-history"],
+    )
