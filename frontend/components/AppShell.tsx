@@ -16,7 +16,12 @@ export default function AppShell({
     <CurrentUserProvider userId={userId}>
     <InstallationAdminProvider isInstallationAdmin={isInstallationAdmin}>
       <div className="shell">
-        <Sidebar isInstallationAdmin={isInstallationAdmin} />
+        <Sidebar
+          isInstallationAdmin={isInstallationAdmin}
+          historyEnabled={
+            process.env.GEOVARIS_SCHEMA_HISTORY_UI_ENABLED === "true"
+          }
+        />
         <main>{children}</main>
       </div>
     </InstallationAdminProvider>

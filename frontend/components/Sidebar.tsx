@@ -6,7 +6,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-export default function Sidebar({ isInstallationAdmin }: { isInstallationAdmin: boolean }) {
+export default function Sidebar({
+  isInstallationAdmin,
+  historyEnabled = false,
+}: {
+  isInstallationAdmin: boolean;
+  historyEnabled?: boolean;
+}) {
   const router = useRouter();
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState("");
@@ -61,6 +67,15 @@ export default function Sidebar({ isInstallationAdmin }: { isInstallationAdmin: 
         <Link className="sidebar-nav-link" href="/projects">Projects</Link>
         <Link className="sidebar-nav-link" href="/data-sources">Data Sources</Link>
         <Link className="sidebar-nav-link" href="/dictionary">Data Dictionary</Link>
+        {historyEnabled && (
+          <Link
+            className="sidebar-nav-link"
+            href="/schema-history"
+            prefetch={false}
+          >
+            Schema History
+          </Link>
+        )}
         <Link className="sidebar-nav-link" href="/governance-directory">Governance Directory</Link>
         <Link className="sidebar-nav-link" href="/governance-org-chart">Governance Org Chart</Link>
         {isInstallationAdmin && (
